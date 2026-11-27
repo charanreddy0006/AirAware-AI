@@ -1,0 +1,46 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --bg-paper: #F7F6F2;
+  --bg-muted: #ECEDE6;
+  --bg-sage: #DCE5DA;
+  --text-ink: #292D29;
+  --text-secondary: #777A70;
+  --accent-forest: #315B46;
+  --border-hairline: #E2E1D9;
+}
+
+body {
+  min-width: 320px;
+  margin: 0;
+  font-family: "DM Sans", "Avenir Next", Avenir, "Segoe UI", sans-serif;
+  background-color: var(--bg-paper);
+  color: var(--text-ink);
+}
+
+.font-editorial {
+  font-family: "Newsreader", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+  font-feature-settings: "kern" 1, "liga" 1;
+}
+
+::selection {
+  color: #F7F6F2;
+  background: #315B46;
+}
+
+button, input, select {
+  font: inherit;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
