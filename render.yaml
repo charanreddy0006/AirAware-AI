@@ -1,0 +1,33 @@
+# Render Blueprint for a FastAPI API and Vite static site.
+# Verify the assigned onrender.com hostnames after the first deploy and keep
+# VITE_API_BASE_URL / CORS_ORIGINS in sync if Render changes either hostname.
+services:
+  - type: web
+    name: airaware-ai-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: CORS_ORIGINS
+        value: https://airaware-ai-web.onrender.com
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+
+  - type: web
+    name: airaware-ai-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: VITE_API_BASE_URL
+        value: https://airaware-ai-api.onrender.com

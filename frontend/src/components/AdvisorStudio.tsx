@@ -12,6 +12,13 @@ import type { ChatTurn, ExplanationResponse, IndoorResponse, RoutineResponse } f
 import { advisorRequest } from "../types/advisor";
 
 type Feature = "routine" | "indoor" | "explain" | "chat";
+const VENTILATION_LABELS = {
+  seal_and_filter: "Keep windows closed and filter",
+  brief_cross_ventilation: "Brief cross-ventilation",
+  relative_lower_pollution_window: "Consider brief ventilation during a relative forecast improvement",
+  data_unavailable: "Ventilation timing unavailable",
+} as const;
+
 const FEATURES: { id: Feature; number: string; title: string; eyebrow: string; action: string }[] = [
   { id: "routine", number: "01", title: "A day with the air in mind", eyebrow: "Family daily planner", action: "Build today's plan" },
   { id: "indoor", number: "02", title: "Make home a calmer refuge", eyebrow: "Indoor air advisor", action: "Review home guidance" },
@@ -124,10 +131,13 @@ export function AdvisorStudio({ location, profile, report }: AdvisorStudioProps)
           {!busy && active === "routine" && !routine && <EmptyPrompt text="Create a morning, afternoon and evening plan using the current AQI, forecast, weather and household preferences." />}
           {!busy && active === "routine" && routine && <div className="pt-5">
             <h4 className="font-editorial text-2xl text-[#292D29]">{routine.headline}</h4>
+            <p className="mt-1 text-[11px] font-semibold uppercase tracking-wider text-[#315B46]">
+              {routine.schedule_day === "tomorrow" ? "Tomorrow" : "Today"} | {new Date(`${routine.schedule_date}T12:00:00`).toLocaleDateString(undefined, { dateStyle: "full" })}
+            </p>
             <p className="mt-2 text-sm leading-6 text-[#686D65]">{routine.best_outdoor_window_summary}</p>
             <div className="mt-5 divide-y divide-[#E8E6DF] border-y border-[#E8E6DF]">
               {routine.schedule.map((block) => <article key={`${block.time_window}-${block.activity}`} className="grid gap-2 py-4 sm:grid-cols-[100px_1fr]">
-                <p className="text-xs font-semibold uppercase tracking-wider text-[#315B46]">{block.time_window}</p>
+                <p className="text-xs font-semibold uppercase tracking-wider text-[#315B46]">{block.daypart}<span className="mt-1 block font-normal normal-case tabular-nums">{block.time_window} local</span></p>
                 <div><h5 className="text-sm font-semibold text-[#292D29]">{block.activity}</h5><p className="mt-1 text-xs leading-5 text-[#686D65]">{block.exposure_precaution}</p><p className="mt-1 text-xs leading-5 text-[#686D65]">Lower-emission idea: {block.emission_saving_tip}</p></div>
               </article>)}
             </div>
@@ -137,7 +147,7 @@ export function AdvisorStudio({ location, profile, report }: AdvisorStudioProps)
 
           {!busy && active === "indoor" && !indoor && <EmptyPrompt text="Get ventilation, filtration, cooking and dust guidance based on the outdoor conditions. Indoor air is not measured by this app." />}
           {!busy && active === "indoor" && indoor && <div className="pt-5">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#315B46]">{indoor.ventilation_decision.replace(/_/g, " ")}</p>
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#315B46]">{VENTILATION_LABELS[indoor.ventilation_decision]}</p>
             <p className="mt-2 text-sm leading-6 text-[#292D29]">{indoor.ventilation_summary}</p>
             <div className="mt-5 divide-y divide-[#E8E6DF] border-y border-[#E8E6DF]">
               {indoor.actions.map((item) => <article key={item.title} className="py-3.5"><div className="flex flex-wrap justify-between gap-2"><h5 className="text-sm font-semibold text-[#292D29]">{item.title}</h5><span className="text-[10px] uppercase tracking-wider text-[#777A70]">{item.cost_tier.replace(/_/g, " ")} · {item.priority}</span></div><p className="mt-1 text-xs leading-5 text-[#686D65]">{item.rationale}</p></article>)}
@@ -163,7 +173,16 @@ export function AdvisorStudio({ location, profile, report }: AdvisorStudioProps)
 
           {!busy && active === "chat" && <div className="pt-5">
             <div className="min-h-48 divide-y divide-[#E8E6DF]">
-              {turns.length === 0 ? <EmptyPrompt text="Ask about today's conditions, a recommendation, or what a pollutant means. Replies use the current telemetry and your household profile." /> : turns.map((turn, index) => <article key={`${index}-${turn.role}`} className="py-3"><p className="text-[10px] font-semibold uppercase tracking-wider text-[#315B46]">{turn.role === "user" ? "You" : "AirAware"}</p><p className="mt-1 whitespace-pre-wrap text-sm leading-6 text-[#292D29]">{turn.content}</p></article>)}
+              {turns.length === 0 ? <div className="py-7 sm:py-9">
+                <p className="max-w-xl font-editorial text-xl leading-7 text-[#686D65]">Ask about {location.name}'s modeled conditions, a recommendation, or a pollutant. Replies use this location's telemetry and your household profile.</p>
+                <div className="mt-4 flex flex-wrap gap-2" aria-label="Suggested air quality questions">
+                  {[
+                    `Can you tell me the air quality of ${location.name}?`,
+                    "What does the current AQI category mean?",
+                    "How do the available PM2.5 and ozone forecasts compare?",
+                  ].map((suggestion) => <button key={suggestion} type="button" onClick={() => void ask(suggestion)} disabled={busy !== null} className="border border-[#DCE5DA] bg-[#F7F6F2] px-3 py-2 text-left text-xs leading-5 text-[#315B46] hover:bg-[#DCE5DA] disabled:opacity-50">{suggestion}</button>)}
+                </div>
+              </div> : turns.map((turn, index) => <article key={`${index}-${turn.role}`} className="py-3"><p className="text-[10px] font-semibold uppercase tracking-wider text-[#315B46]">{turn.role === "user" ? "You" : "AirAware"}</p><p className="mt-1 whitespace-pre-wrap text-sm leading-6 text-[#292D29]">{turn.content}</p></article>)}
             </div>
             <form className="mt-4 flex gap-2 border-t border-[#E8E6DF] pt-4" onSubmit={(event) => { event.preventDefault(); void ask(); }}>
               <label className="sr-only" htmlFor="advisor-question">Your air quality question</label>

@@ -246,4 +246,18 @@ describe("AirAware AI Phase 3 Dashboard", () => {
     const saved = window.localStorage.getItem("airaware:household-profile:v1");
     expect(saved).toContain("children");
   });
+
+  it("provides compact navigation and a separate search row below wide desktop", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => buildSampleReport(),
+    }));
+    render(<App />);
+    expect(await screen.findByText("168")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Toggle navigation menu" }));
+    const compactNav = screen.getByRole("navigation", { name: "Compact primary sections" });
+    expect(compactNav).toHaveTextContent("Overview");
+    expect(compactNav).toHaveTextContent("Field Guides");
+    expect(screen.getAllByLabelText("Search city for air quality").length).toBeGreaterThan(0);
+  });
 });

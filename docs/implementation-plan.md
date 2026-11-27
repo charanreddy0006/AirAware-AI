@@ -4,7 +4,7 @@
 **Domain:** Intelligent Urban Air Quality Assistant for Severe Winter Smog
 **Cost Constraint:** Free & open-source services only; Google AI Studio free tier (`GEMINI_API_KEY`); zero Google Cloud credits.
 
-**Current delivery status:** Phases 1–3 and Phase 3.1 quality fixes are implemented. Phase 4 and the advisor portions of Phase 5 are implemented in the current MVP. Phase 6 test/deployment polish and Phase 7 hosting verification remain ongoing; no live service deployment has been performed.
+**Current delivery status:** Phases 1–3, Phase 3.1, Gemini advisor features, and the final functional quality improvements below are implemented. Test results are reported per verification run; deployment remains an operator action and no live service deployment is implied.
 
 ---
 
@@ -126,3 +126,12 @@ AirAware-AI/
 ### Phase 7: Deployment, README & Demonstration Readiness
 - Write comprehensive `README.md` (architecture, API attribution, local setup, free-tier deployment steps for Render/Railway + Vercel/Netlify/Cloudflare Pages) and `docs/architecture.md`.
 - Perform final end-to-end verification across backend tests, frontend tests, production build, and live server health/smoke checks.
+- Render API and static-site configuration is prepared in `render.yaml`; production deployment, hostname/CORS confirmation, and live URL verification remain operator actions and are not claimed complete.
+
+### Final functional quality improvements
+- Ground chat in an explicit selected-location block, current AQI/pollutants, and timestamped forecast context. If the question names another city, geocode it and retrieve its own telemetry; report an understandable error if it cannot be resolved. Keep strict number/time validation in place.
+- Build family plans against selected-location local time. Include the schedule date, omit elapsed dayparts, use only supplied forecast ranges for the target date, and validate chronology. When the remaining day is over, target the next day's forecast.
+- Rank lower-pollution windows using relative AQI plus available pollutant forecasts (PM2.5, PM10, NO2, ozone), and show which forecast comparisons contributed. These periods are never represented as guaranteed safe.
+- Keep the header's full navigation at wide desktop sizes and provide a compact toggle menu with a separate search row at smaller widths.
+- Keep all four Gemini features educational and telemetry-grounded. Outdoor model data is not indoor measurement; Open-Meteo station observations are not connected.
+- Required setup: `backend/.env` with server-side Gemini settings; install `backend/requirements.txt` (including IANA `tzdata` for Windows local-time planning); install frontend packages from `frontend/package-lock.json`.

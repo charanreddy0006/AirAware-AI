@@ -208,6 +208,7 @@ export function ForecastSection({
                       Avg AQI {win.average_us_aqi ?? "N/A"}
                     </span>
                   </div>
+                  <p className="text-[10px] font-semibold uppercase tracking-wider text-[#315B46]">Why this period</p>
                   <p className="text-xs text-[#777A70] leading-relaxed">{win.note}</p>
                 </div>
               ))}

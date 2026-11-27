@@ -1,10 +1,12 @@
 """Application settings loaded safely from environment variables."""
 
+import json
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -39,14 +41,14 @@ class Settings(BaseSettings):
 
     BACKEND_HOST: str = "127.0.0.1"
     BACKEND_PORT: int = 8000
-    CORS_ORIGINS: list[str] = [
+    CORS_ORIGINS: Annotated[list[str], NoDecode] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
 
     # Google AI Studio free-tier key (never expose to frontend)
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    GEMINI_MODEL: str = "gemini-2.5-flash"
 
     # Open-Meteo endpoints (free, no API key required)
     OPEN_METEO_AIR_QUALITY_URL: str = "https://air-quality-api.open-meteo.com/v1/air-quality"
@@ -64,9 +66,22 @@ class Settings(BaseSettings):
     def parse_cors_origins(cls, value: object) -> list[str]:
         """Support comma-separated strings or JSON lists from .env."""
         if isinstance(value, str):
-            return [origin.strip() for origin in value.split(",") if origin.strip()]
+            normalized = value.strip()
+            if normalized.startswith("["):
+                try:
+                    decoded = json.loads(normalized)
+                except json.JSONDecodeError:
+                    decoded = None
+                if isinstance(decoded, list):
+                    value = decoded
+            if isinstance(value, str):
+                return [
+                    origin.strip().rstrip("/")
+                    for origin in value.split(",")
+                    if origin.strip()
+                ]
         if isinstance(value, list):
-            return [str(origin).strip() for origin in value if str(origin).strip()]
+            return [str(origin).strip().rstrip("/") for origin in value if str(origin).strip()]
         return ["http://localhost:5173", "http://127.0.0.1:5173"]
 
     @property

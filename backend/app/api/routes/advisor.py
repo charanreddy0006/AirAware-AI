@@ -1,10 +1,12 @@
 """Rate-limited, telemetry-grounded Gemini advisor routes."""
 
+import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
 
 from app.core.config import get_settings
+from app.core.exceptions import AirAwareError
 from app.core.rate_limit import limiter
 from app.schemas.ai import (
     AdvisorChatRequest,
@@ -14,10 +16,33 @@ from app.schemas.ai import (
     IndoorGuideResponse,
     PollutionExplanationResponse,
 )
+from app.schemas.air_quality import AirQualityReport
 from app.services.advisor_service import GeminiAdvisorService
 from app.services.air_quality_service import AirQualityService
 
 router = APIRouter(prefix="/advisor", tags=["advisor"])
+_LOCATION_INTENT = re.compile(
+    r"\b(?:in|of|for|near|around)\s+(?P<place>[\w][\w.' -]{0,55}?)(?=\s+(?:today|now|currently|please|right now|this morning|this afternoon|this evening|in|of|for|near|around)\b|[?.,!;:]|$)",
+    re.IGNORECASE,
+)
+_NON_PLACE_PHRASES = {
+    "my family", "our family", "my home", "our home", "the family",
+    "sensitive groups", "children", "my children", "our children", "the city",
+}
+_GENERIC_PLACE_LEADS = {
+    "a", "an", "the", "my", "our", "their", "people", "children", "family",
+    "families", "outdoor", "indoor", "exercise", "activity", "activities", "me", "us",
+}
+
+
+def _requested_city(question: str) -> str | None:
+    """Extract an explicitly named place after common location prepositions."""
+    for match in _LOCATION_INTENT.finditer(question):
+        candidate = " ".join(match.group("place").split()).strip(" .'")
+        first_word = candidate.casefold().split(" ", 1)[0] if candidate else ""
+        if candidate and candidate.casefold() not in _NON_PLACE_PHRASES and first_word not in _GENERIC_PLACE_LEADS:
+            return candidate
+    return None
 
 
 def _configured_ai_limit() -> str:
@@ -77,6 +102,30 @@ async def explain_pollution(
     return await advisor.explain_pollution(await _telemetry(body, telemetry), body.profile)
 
 
+async def _resolve_chat_report(
+    question: str, report: AirQualityReport, telemetry: AirQualityService
+) -> AirQualityReport:
+    requested_city = _requested_city(question)
+    if not requested_city or requested_city.casefold() == report.location.name.casefold():
+        return report
+    results = await telemetry.search_locations(requested_city, count=6)
+    exact_matches = [item for item in results.results if item.name.casefold() == requested_city.casefold()]
+    if not exact_matches:
+        raise AirAwareError(
+            f"I couldn't match '{requested_city}' to a city. Select the city in search before asking about its air quality.",
+            code="chat_location_unresolved",
+            status_code=422,
+            details={"provider": "open_meteo_geocoding"},
+        )
+    match = exact_matches[0]
+    return await telemetry.get_air_quality_report(
+        latitude=match.latitude,
+        longitude=match.longitude,
+        timezone=match.timezone,
+        location_name=match.name,
+    )
+
+
 @router.post("/chat", response_model=AdvisorChatResponse)
 @limiter.limit(_configured_ai_limit)
 async def chat(
@@ -86,5 +135,9 @@ async def chat(
     telemetry: Annotated[AirQualityService, Depends(get_air_quality_service)],
 ) -> AdvisorChatResponse:
     advisor.ensure_configured()
-    report = await _telemetry(body, telemetry)
-    return await advisor.chat(body, report)
+    selected_report = await _telemetry(body, telemetry)
+    report = await _resolve_chat_report(body.question, selected_report, telemetry)
+    response = await advisor.chat(body, report)
+    if report.location.name.casefold() != selected_report.location.name.casefold():
+        response = response.model_copy(update={"answer": f"For {report.location.name}: {response.answer}"})
+    return response

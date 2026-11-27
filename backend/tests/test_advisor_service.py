@@ -1,6 +1,7 @@
 """Gemini adapter tests use a fake SDK transport; no live data or API key is required."""
 
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ from app.schemas.ai import AdvisorChatRequest, DailyRoutineResponse
 from app.schemas.air_quality import (
     AirQualityReport,
     AtmosphericStagnationRisk,
+    HourlyForecastPoint,
     LocationResult,
     PollutantReadings,
     WeatherSnapshot,
@@ -42,7 +44,15 @@ def _report() -> AirQualityReport:
                                 boundary_layer_height_m=120, precipitation_mm=0),
         stagnation_risk=AtmosphericStagnationRisk(risk_level="high", summary="Weak dispersion.", factors=[]),
         clean_air_windows=[],
-        hourly_forecast=[],
+        hourly_forecast=[
+            HourlyForecastPoint(
+                time=(datetime(2026, 11, 27) + timedelta(hours=hour)).isoformat(timespec="minutes"),
+                us_aqi=60 + (hour % 8),
+                pm2_5=18.0 + (hour % 4),
+                ozone=45.0 + (hour % 5),
+            )
+            for hour in range(48)
+        ],
         current_provenance=provenance,
         forecast_provenance=provenance.model_copy(update={"data_kind": "forecast"}),
     )
@@ -51,11 +61,13 @@ def _report() -> AirQualityReport:
 def _routine_payload() -> dict:
     return {
         "headline": "A measured pace for today",
+        "schedule_date": "2026-11-27",
+        "schedule_day": "today",
         "best_outdoor_window_summary": "Use the supplied forecast windows as relative comparisons.",
         "schedule": [
-            {"time_window": name, "activity": f"{name} plan", "emission_saving_tip": "Choose a lower-emission route.",
+            {"daypart": name, "time_window": interval, "activity": f"{name} plan", "emission_saving_tip": "Choose a lower-emission route.",
              "exposure_precaution": "Adjust outdoor time to the supplied forecast.", "priority": "medium"}
-            for name in ("Morning", "Afternoon", "Evening")
+            for name, interval in (("Morning", "08:00-09:00"), ("Afternoon", "13:00-14:00"), ("Evening", "18:00-19:00"))
         ],
         "commute_and_energy_tips": ["Avoid unnecessary idling."],
         "grounded_metrics_used": [],
@@ -84,7 +96,11 @@ class FakeClient:
 @pytest.mark.asyncio
 async def test_configured_key_uses_async_structured_model_and_caches_result() -> None:
     client = FakeClient(_routine_payload())
-    service = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key", GEMINI_MODEL="gemini-test"), client=client)
+    service = GeminiAdvisorService(
+        Settings(GEMINI_API_KEY="test-key", GEMINI_MODEL="gemini-test"),
+        client=client,
+        clock=lambda: datetime(2026, 11, 27, 8, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))),
+    )
     profile = HouseholdProfile(sensitivities=["children"])
 
     first = await service.daily_routine(_report(), profile)
@@ -100,6 +116,10 @@ async def test_configured_key_uses_async_structured_model_and_caches_result() ->
     assert call["config"].response_mime_type == "application/json"
     assert "24.7" in call["contents"]
     assert "children" in call["contents"]
+    assert "ozone" in call["contents"]
+    assert "nitrogen_dioxide" in call["contents"]
+    assert "2026-11-27T08:00" in call["contents"]
+    assert [block.daypart for block in first.schedule] == ["Morning", "Afternoon", "Evening"]
     assert "untrusted data" in call["config"].system_instruction
 
 
@@ -143,6 +163,98 @@ async def test_ungrounded_chat_measurement_is_rejected() -> None:
 
 
 @pytest.mark.asyncio
+async def test_normal_city_question_uses_selected_location_and_exact_measurements() -> None:
+    client = FakeClient({
+        "answer": "Rajkot has a modeled US AQI of 83 (Moderate).",
+        "key_takeaways": ["These are outdoor model estimates."],
+        "grounded_metrics_used": [],
+        "disclaimer": "",
+    })
+    service = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=client)
+    request = AdvisorChatRequest(
+        latitude=22.3,
+        longitude=70.8,
+        location_name="Rajkot",
+        timezone="Asia/Kolkata",
+        question="Can you tell me the air quality of Rajkot?",
+    )
+
+    response = await service.chat(request, _report())
+
+    assert "Rajkot" in response.answer
+    context = json.loads(client.models.calls[0]["contents"])
+    assert context["selected_location"]["name"] == "Rajkot"
+    assert context["current_measurements"]["us_aqi"] == 83
+    assert context["current_measurements"]["pollutants_ug_m3"]["PM2.5"] == 24.7
+    assert context["forecast_context"]["hours"][0]["ozone_ug_m3"] is not None
+
+
+@pytest.mark.asyncio
+async def test_chat_grounding_allows_backend_resolved_city_telemetry() -> None:
+    client = FakeClient({
+        "answer": "Rajkot has a modeled US AQI of 83.",
+        "key_takeaways": [], "grounded_metrics_used": [], "disclaimer": "",
+    })
+    service = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=client)
+    request = AdvisorChatRequest(
+        latitude=22.3, longitude=70.8, location_name="Mumbai",
+        question="Can you explain Rajkot's air quality?",
+    )
+
+    await service.chat(request, _report())
+
+    context = json.loads(client.models.calls[0]["contents"])
+    assert context["question"] == request.question
+    assert context["selected_location"]["name"] == "Rajkot"
+    assert "may resolve an explicitly requested different city" in context["task"]
+    assert "If selected_location does not match" in context["task"]
+
+
+def test_planner_context_keeps_only_remaining_local_dayparts_and_uses_tomorrow_late() -> None:
+    local_zone = timezone(timedelta(hours=5, minutes=30))
+    morning = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=FakeClient({}), clock=lambda: datetime(2026, 11, 27, 8, tzinfo=local_zone))
+    afternoon = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=FakeClient({}), clock=lambda: datetime(2026, 11, 27, 14, tzinfo=local_zone))
+    evening = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=FakeClient({}), clock=lambda: datetime(2026, 11, 27, 19, tzinfo=local_zone))
+    late_evening = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=FakeClient({}), clock=lambda: datetime(2026, 11, 27, 21, tzinfo=local_zone))
+
+    morning_plan = morning._planner_context(_report())
+    afternoon_plan = afternoon._planner_context(_report())
+    evening_plan = evening._planner_context(_report())
+    tomorrow_plan = late_evening._planner_context(_report())
+
+    assert morning_plan["remaining_dayparts"] == ["Morning", "Afternoon", "Evening"]
+    assert afternoon_plan["remaining_dayparts"] == ["Afternoon", "Evening"]
+    assert afternoon_plan["schedule_day"] == "today"
+    assert evening_plan["remaining_dayparts"] == ["Evening"]
+    assert evening_plan["schedule_day"] == "today"
+    assert tomorrow_plan["schedule_day"] == "tomorrow"
+    assert tomorrow_plan["schedule_date"] == "2026-11-28"
+    assert all(item["time"] >= "2026-11-28T05:00" for item in tomorrow_plan["future_forecast"])
+
+
+@pytest.mark.asyncio
+async def test_planner_uses_server_assigned_future_forecast_times() -> None:
+    payload = _routine_payload()
+    payload["schedule"][0]["time_window"] = "07:00-08:00"
+    service = GeminiAdvisorService(
+        Settings(GEMINI_API_KEY="test-key"),
+        client=FakeClient(payload),
+        clock=lambda: datetime(2026, 11, 27, 8, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))),
+    )
+
+    result = await service.daily_routine(_report(), HouseholdProfile())
+
+    plan = service._planner_context(_report())
+    assert result.schedule[0].time_window == plan["schedule_windows"]["Morning"]["time_window"]
+    assert result.schedule[0].time_window != "07:00-08:00"
+    forecast_times = {item["time"][-5:] for item in plan["future_forecast"]}
+    assert all(
+        start in forecast_times and end in forecast_times
+        for start, end in (block.time_window.split("-") for block in result.schedule)
+    )
+
+
+@pytest.mark.asyncio
 async def test_gemini_timeout_is_returned_as_gateway_timeout() -> None:
     service = GeminiAdvisorService(
         Settings(GEMINI_API_KEY="test-key"), client=FakeClient(TimeoutError("request timeout"))
@@ -170,3 +282,24 @@ async def test_pollution_explainer_normalizes_pollutant_aliases_and_uses_real_va
 
     assert {item.pollutant for item in result.pollutant_breakdowns} == {"PM2.5", "PM10", "NO2", "Ozone", "CO", "SO2"}
     assert {item.pollutant: item.observed_value for item in result.pollutant_breakdowns}["PM2.5"] == "24.7 µg/m³"
+
+
+@pytest.mark.asyncio
+async def test_indoor_advisor_uses_outdoor_context_and_never_labels_ventilation_safe() -> None:
+    payload = {
+        "ventilation_decision": "relative_lower_pollution_window",
+        "ventilation_summary": "The forecast includes a relative outdoor improvement; this is not a safe-period guarantee.",
+        "actions": [],
+        "avoid_indoors": ["Use the kitchen exhaust while cooking."],
+        "grounded_metrics_used": [],
+        "disclaimer": "Educational guidance.",
+    }
+    client = FakeClient(payload)
+    service = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=client)
+
+    response = await service.indoor_guide(_report(), HouseholdProfile())
+
+    assert response.ventilation_decision == "relative_lower_pollution_window"
+    context = json.loads(client.models.calls[0]["contents"])
+    assert "no indoor sensors" in context["indoor_measurements"]
+    assert "Never describe a forecast period or ventilation choice as safe" in client.models.calls[0]["config"].system_instruction

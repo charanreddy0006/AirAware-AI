@@ -19,8 +19,8 @@ const report = {
 function responseFor(url: string) {
   const base = { grounded_metrics_used: ["Current US AQI: 83 (Moderate)"], disclaimer: "Educational guidance.", model_used: "gemini-test", is_cached: false };
   if (url.endsWith("/routine")) return {
-    ...base, headline: "A considered family day", best_outdoor_window_summary: "Compare forecast periods.",
-    schedule: ["Morning", "Afternoon", "Evening"].map((time) => ({ time_window: time, activity: `${time} activities`, emission_saving_tip: "Walk the shorter route.", exposure_precaution: "Use the forecast as a guide.", priority: "medium" })),
+    ...base, headline: "A considered family day", schedule_date: "2026-11-27", schedule_day: "today", best_outdoor_window_summary: "Compare forecast periods.",
+    schedule: ["Morning", "Afternoon", "Evening"].map((daypart) => ({ daypart, time_window: "08:00-09:00", activity: `${daypart} activities`, emission_saving_tip: "Walk the shorter route.", exposure_precaution: "Use the forecast as a guide.", priority: "medium" })),
     commute_and_energy_tips: ["Avoid unnecessary idling."],
   };
   if (url.endsWith("/indoor")) return {
@@ -58,13 +58,26 @@ describe("AdvisorStudio", () => {
     expect(screen.getByText("24.7 µg/m³")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Air quality assistant/i }));
-    fireEvent.change(screen.getByLabelText("Your air quality question"), { target: { value: "What does today's AQI mean?" } });
-    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    fireEvent.click(screen.getByRole("button", { name: /air quality of Rajkot/i }));
     expect(await screen.findByText("The current modeled AQI is 83.")).toBeInTheDocument();
 
     expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([
       "/api/advisor/routine", "/api/advisor/indoor", "/api/advisor/explain", "/api/advisor/chat",
     ]);
+  });
+
+  it("shows a user-friendly grounding error and allows retry", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: false,
+      status: 502,
+      json: async () => ({ error: { code: "ai_ungrounded_measurement", message: "The model measurement was not present in telemetry." } }),
+    }));
+    render(<AdvisorStudio location={location} profile={profile} report={report} />);
+    fireEvent.click(screen.getByRole("button", { name: /Air quality assistant/i }));
+    fireEvent.change(screen.getByLabelText("Your air quality question"), { target: { value: "Can you tell me the air quality of Rajkot?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    expect(await screen.findByText(/not present in the supplied telemetry/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
   it("explains missing Gemini configuration without blocking the dashboard", async () => {

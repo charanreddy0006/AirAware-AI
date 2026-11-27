@@ -33,10 +33,14 @@ async function parseErrorResponse(response: Response): Promise<ApiClientError> {
       detail?: string;
     };
     if (body?.error?.message) {
+      const code = body.error.code ?? "api_error";
+      const message = code === "ai_ungrounded_measurement"
+        ? "The reply included a measurement or time not present in the supplied telemetry. Try again or ask about the selected location."
+        : body.error.message;
       return new ApiClientError(
-        body.error.message,
+        message,
         response.status,
-        body.error.code ?? "api_error"
+        code
       );
     }
     if (typeof body?.detail === "string") {

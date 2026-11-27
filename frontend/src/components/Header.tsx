@@ -55,7 +55,7 @@ export function Header({
 
             <nav
               aria-label="Primary sections"
-              className="hidden xl:flex items-center gap-5 text-xs font-medium text-[#777A70]"
+              className="hidden 2xl:flex items-center gap-4 text-xs font-medium text-[#777A70] whitespace-nowrap"
             >
               <a href="#overview" className="hover:text-[#292D29] transition-colors">
                 Overview
@@ -75,20 +75,14 @@ export function Header({
             </nav>
           </div>
 
-          <div className="hidden lg:block flex-1 min-w-[240px] max-w-md">
+          <div className="hidden 2xl:block flex-1 min-w-[240px] max-w-sm">
             <LocationSearch
               currentLocation={location}
               onSelectLocation={onSelectLocation}
             />
           </div>
 
-          <div className="hidden md:flex items-center gap-2.5 shrink-0">
-            {report && (
-              <span className="text-[11px] text-[#777A70] tabular-nums pr-1">
-                {dataStatus} · Retrieved {retrievedAt ? new Date(retrievedAt).toLocaleString() : "Unavailable"}
-              </span>
-            )}
-
+          <div className="hidden lg:flex items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={onRefresh}
@@ -125,13 +119,13 @@ export function Header({
             type="button"
             onClick={() => setMobileMenuOpen((prev) => !prev)}
             aria-label="Toggle navigation menu"
-            className="md:hidden inline-flex items-center justify-center rounded border border-[#E2E1D9] bg-white p-1.5 text-[#292D29]"
+            className="2xl:hidden inline-flex items-center justify-center rounded border border-[#E2E1D9] bg-white p-1.5 text-[#292D29]"
           >
             {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
           </button>
         </div>
 
-        <div className="mt-2.5 lg:hidden">
+        <div className="mt-2.5 2xl:hidden">
           <LocationSearch
             currentLocation={location}
             onSelectLocation={onSelectLocation}
@@ -139,33 +133,26 @@ export function Header({
         </div>
 
         {mobileMenuOpen && (
-          <div className="mt-2.5 pt-2.5 border-t border-[#E2E1D9] flex flex-wrap items-center justify-between gap-2 md:hidden">
-            <div className="text-xs text-[#777A70] tabular-nums">
-              {report
-                ? `${dataStatus} · Retrieved ${retrievedAt ? new Date(retrievedAt).toLocaleString() : "Unavailable"}`
-                : "Awaiting telemetry..."}
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onRefresh}
-                disabled={loading}
-                className="inline-flex items-center gap-1 rounded border border-[#E2E1D9] bg-white px-2.5 py-1 text-xs text-[#292D29]"
-              >
-                <RefreshCw className={`w-3 h-3 text-[#315B46] ${loading ? "animate-spin" : ""}`} />
-                Refresh
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  onOpenProfile();
-                }}
-                className="inline-flex items-center gap-1 rounded border border-[#E2E1D9] bg-white px-2.5 py-1 text-xs text-[#292D29]"
-              >
-                <Users className="w-3 h-3 text-[#315B46]" />
-                Household ({sensitivityCount})
-              </button>
+          <div className="mt-3 border-t border-[#E2E1D9] pt-3 2xl:hidden">
+            <nav aria-label="Compact primary sections" className="flex flex-wrap gap-x-5 gap-y-2 text-xs font-medium text-[#777A70]">
+              {[["Overview", "#overview"], ["Pollutants", "#pollutants"], ["Meteorology", "#meteorology"], ["48h Forecast", "#forecast"], ["Field Guides", "#advisors"]].map(([label, href]) => (
+                <a key={href} href={href} onClick={() => setMobileMenuOpen(false)} className="hover:text-[#292D29]">{label}</a>
+              ))}
+            </nav>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-[#777A70] tabular-nums">
+                {report
+                  ? `${dataStatus} | Retrieved ${retrievedAt ? new Date(retrievedAt).toLocaleString() : "Unavailable"}`
+                  : "Awaiting telemetry..."}
+              </div>
+              <div className="flex lg:hidden items-center gap-2">
+                <button type="button" onClick={onRefresh} disabled={loading} className="inline-flex items-center gap-1 rounded border border-[#E2E1D9] bg-white px-2.5 py-1 text-xs text-[#292D29]">
+                  <RefreshCw className={`w-3 h-3 text-[#315B46] ${loading ? "animate-spin" : ""}`} /> Refresh
+                </button>
+                <button type="button" onClick={() => { setMobileMenuOpen(false); onOpenProfile(); }} className="inline-flex items-center gap-1 rounded border border-[#E2E1D9] bg-white px-2.5 py-1 text-xs text-[#292D29]">
+                  <Users className="w-3 h-3 text-[#315B46]" /> Household ({sensitivityCount})
+                </button>
+              </div>
             </div>
           </div>
         )}

@@ -1,9 +1,13 @@
 """AI endpoints stay available as well-described configuration errors without credentials."""
 
+from types import SimpleNamespace
+
 import pytest
 from fastapi.testclient import TestClient
 
+from app.api.routes.advisor import _requested_city, _resolve_chat_report
 from app.core.config import Settings
+from app.core.exceptions import AirAwareError
 from app.main import create_app
 
 
@@ -24,3 +28,43 @@ def test_advisor_route_reports_missing_key_without_crashing(path: str) -> None:
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "ai_not_configured"
     assert "GEMINI_API_KEY" in response.json()["error"]["message"]
+
+
+def test_chat_location_parser_handles_ordinary_city_questions_and_non_location_phrases() -> None:
+    assert _requested_city("Can you tell me the air quality of Rajkot?") == "Rajkot"
+    assert _requested_city("What is the air quality in Delhi today?") == "Delhi"
+    assert _requested_city("What should I do for children in Mumbai?") == "Mumbai"
+    assert _requested_city("What is a good time for outdoor exercise in Rajkot?") == "Rajkot"
+    assert _requested_city("What precautions should my family take today?") is None
+
+
+@pytest.mark.asyncio
+async def test_chat_uses_geocoded_telemetry_when_question_names_another_city() -> None:
+    chosen_report = SimpleNamespace(location=SimpleNamespace(name="Rajkot"))
+    delhi = SimpleNamespace(name="Delhi", latitude=28.6, longitude=77.2, timezone="Asia/Kolkata")
+
+    class TelemetryStub:
+        async def search_locations(self, query: str, count: int):
+            assert query == "Delhi"
+            assert count == 6
+            return SimpleNamespace(results=[delhi])
+
+        async def get_air_quality_report(self, **kwargs):
+            assert kwargs == {"latitude": 28.6, "longitude": 77.2, "timezone": "Asia/Kolkata", "location_name": "Delhi"}
+            return SimpleNamespace(location=SimpleNamespace(name="Delhi"))
+
+    report = await _resolve_chat_report("What is the air quality in Delhi?", chosen_report, TelemetryStub())
+    assert report.location.name == "Delhi"
+
+
+@pytest.mark.asyncio
+async def test_chat_does_not_fall_back_to_selected_city_when_target_city_is_unmatched() -> None:
+    chosen_report = SimpleNamespace(location=SimpleNamespace(name="Rajkot"))
+
+    class TelemetryStub:
+        async def search_locations(self, query: str, count: int):
+            return SimpleNamespace(results=[])
+
+    with pytest.raises(AirAwareError) as error:
+        await _resolve_chat_report("What is the air quality in Nowhere City?", chosen_report, TelemetryStub())
+    assert error.value.code == "chat_location_unresolved"

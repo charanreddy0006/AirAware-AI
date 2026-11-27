@@ -20,6 +20,7 @@ class AdvisorLocationRequest(BaseModel):
 class RoutineTimeBlock(BaseModel):
     """Actionable low-emission daily routine block."""
 
+    daypart: Literal["Morning", "Afternoon", "Evening"]
     time_window: str
     activity: str
     emission_saving_tip: str
@@ -31,6 +32,8 @@ class DailyRoutineResponse(BaseModel):
     """Structured low-emission daily routine generated from live smog data."""
 
     headline: str
+    schedule_date: str
+    schedule_day: Literal["today", "tomorrow"]
     best_outdoor_window_summary: str
     schedule: list[RoutineTimeBlock]
     commute_and_energy_tips: list[str]
@@ -38,6 +41,29 @@ class DailyRoutineResponse(BaseModel):
     disclaimer: str
     model_used: str = "gemini"
     is_cached: bool = False
+
+
+class DailyRoutineDraftBlock(BaseModel):
+    """Gemini-authored routine content; server assigns validated forecast times."""
+
+    daypart: Literal["Morning", "Afternoon", "Evening"]
+    activity: str
+    emission_saving_tip: str
+    exposure_precaution: str
+    priority: Literal["high", "medium", "low"]
+
+
+class DailyRoutineDraftResponse(BaseModel):
+    """Structured family routine content without model-generated clock ranges."""
+
+    headline: str
+    schedule_date: str
+    schedule_day: Literal["today", "tomorrow"]
+    best_outdoor_window_summary: str
+    schedule: list[DailyRoutineDraftBlock]
+    commute_and_energy_tips: list[str]
+    grounded_metrics_used: list[str]
+    disclaimer: str
 
 
 class IndoorActionItem(BaseModel):
@@ -52,7 +78,12 @@ class IndoorActionItem(BaseModel):
 class IndoorGuideResponse(BaseModel):
     """Structured indoor air-quality improvement plan."""
 
-    ventilation_decision: Literal["seal_and_filter", "brief_cross_ventilation", "safe_to_ventilate"]
+    ventilation_decision: Literal[
+        "seal_and_filter",
+        "brief_cross_ventilation",
+        "relative_lower_pollution_window",
+        "data_unavailable",
+    ]
     ventilation_summary: str
     actions: list[IndoorActionItem]
     avoid_indoors: list[str]

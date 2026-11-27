@@ -203,24 +203,52 @@ def find_clean_air_windows(
     forecast: list[HourlyForecastPoint],
     max_windows: int = 3,
 ) -> list[CleanAirWindow]:
-    """Identify up to `max_windows` contiguous lower-pollution outdoor forecast windows."""
-    valid_points = [p for p in forecast if p.us_aqi is not None]
+    """Rank relative lower-pollution windows using AQI and available pollutant forecasts."""
+    valid_points = [point for point in forecast if point.us_aqi is not None]
     if not valid_points:
         return []
 
-    min_aqi = min(p.us_aqi for p in valid_points if p.us_aqi is not None)
-    if min_aqi <= 100:
-        threshold = min(100, max(min_aqi + 20, round(min_aqi * 1.25)))
-        ceiling_note = (
-            "Relative forecast improvement (Good to Moderate US AQI range); "
-            "conditions are not guaranteed safe."
+    min_aqi = min(point.us_aqi for point in valid_points if point.us_aqi is not None)
+    threshold = (
+        min(100, max(min_aqi + 20, round(min_aqi * 1.25)))
+        if min_aqi <= 100
+        else min_aqi + 25
+    )
+    pollutant_fields = (("PM2.5", "pm2_5"), ("PM10", "pm10"), ("NO2", "nitrogen_dioxide"), ("Ozone", "ozone"))
+    baseline: dict[str, float] = {
+        label: sum(value for point in forecast if (value := getattr(point, field)) is not None)
+        / sum(getattr(point, field) is not None for point in forecast)
+        for label, field in pollutant_fields
+        if any(getattr(point, field) is not None for point in forecast)
+    }
+    baseline_aqi = sum(point.us_aqi for point in valid_points if point.us_aqi is not None) / len(valid_points)
+
+    def relative_score(points: list[HourlyForecastPoint]) -> float:
+        ratios = [
+            (sum(point.us_aqi for point in points if point.us_aqi is not None) / len(points)) / max(baseline_aqi, 1.0)
+        ]
+        for label, field in pollutant_fields:
+            if label in baseline:
+                values = [getattr(point, field) for point in points if getattr(point, field) is not None]
+                if values:
+                    ratios.append((sum(values) / len(values)) / max(baseline[label], 0.01))
+        return sum(ratios) / len(ratios)
+
+    def explain(points: list[HourlyForecastPoint]) -> str:
+        average_aqi = round(sum(point.us_aqi for point in points if point.us_aqi is not None) / len(points))
+        aqi_comparison = (
+            f"US AQI remains elevated at {average_aqi} (48-hour mean {round(baseline_aqi)})"
+            if average_aqi > 100
+            else f"US AQI {average_aqi} vs {round(baseline_aqi)} 48-hour mean"
         )
-    else:
-        threshold = min_aqi + 25
-        ceiling_note = (
-            "Lowest relative pollution window in forecast (AQI remains elevated; "
-            "keep outdoor exposure brief. This is not a guarantee of safe conditions.)"
-        )
+        comparisons = [aqi_comparison]
+        for label, field in pollutant_fields:
+            values = [getattr(point, field) for point in points if getattr(point, field) is not None]
+            if values and label in baseline:
+                mean_value = sum(values) / len(values)
+                direction = "lower" if mean_value < baseline[label] else "not lower"
+                comparisons.append(f"{label} {mean_value:.1f} {direction} than {baseline[label]:.1f} forecast mean")
+        return "Relative comparison: " + "; ".join(comparisons) + ". Forecast conditions are not guaranteed safe."
 
     runs: list[list[HourlyForecastPoint]] = []
     current_run: list[HourlyForecastPoint] = []
@@ -235,31 +263,21 @@ def find_clean_air_windows(
         runs.append(current_run)
 
     if not runs:
-        # Fall back to top individual forecast hours without fabricating ranges
-        best_single = sorted(
-            valid_points,
-            key=lambda p: (p.us_aqi if p.us_aqi is not None else 9999, p.time),
-        )[:max_windows]
-        return [_summarize_window([pt], ceiling_note) for pt in best_single]
+        best_single = sorted(valid_points, key=lambda point: (relative_score([point]), point.time))[:max_windows]
+        return [
+            _summarize_window([point], explain([point]))
+            for point in sorted(best_single, key=lambda item: item.time)
+        ]
 
-    # Split overly long runs into <= 6-hour actionable windows before ranking
     chunks: list[list[HourlyForecastPoint]] = []
     for run in runs:
-        for i in range(0, len(run), 6):
-            segment = run[i : i + 6]
+        for index in range(0, len(run), 6):
+            segment = run[index : index + 6]
             if len(segment) >= 2:
                 chunks.append(segment)
-
     if not chunks:
         chunks = runs
 
-    ranked = sorted(
-        chunks,
-        key=lambda seg: (
-            sum(p.us_aqi for p in seg if p.us_aqi is not None) / len(seg),
-            -len(seg),
-            seg[0].time,
-        ),
-    )[:max_windows]
-    ranked.sort(key=lambda seg: seg[0].time)
-    return [_summarize_window(seg, ceiling_note) for seg in ranked]
+    ranked = sorted(chunks, key=lambda segment: (relative_score(segment), -len(segment), segment[0].time))[:max_windows]
+    ranked.sort(key=lambda segment: segment[0].time)
+    return [_summarize_window(segment, explain(segment)) for segment in ranked]

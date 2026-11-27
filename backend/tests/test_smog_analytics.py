@@ -92,3 +92,20 @@ def test_find_clean_air_windows_clean_and_elevated_and_empty() -> None:
     elevated_windows = find_clean_air_windows(elevated_forecast)
     assert len(elevated_windows) == 1
     assert "remains elevated" in elevated_windows[0].note.lower()
+
+
+def test_lower_pollution_window_ranking_uses_pollutants_and_explains_comparison() -> None:
+    forecast = [
+        HourlyForecastPoint(time="2026-11-27T08:00", us_aqi=40, pm2_5=10, ozone=100),
+        HourlyForecastPoint(time="2026-11-27T09:00", us_aqi=40, pm2_5=10, ozone=100),
+        HourlyForecastPoint(time="2026-11-27T10:00", us_aqi=130, pm2_5=25, ozone=130),
+        HourlyForecastPoint(time="2026-11-27T13:00", us_aqi=45, pm2_5=20, ozone=30),
+        HourlyForecastPoint(time="2026-11-27T14:00", us_aqi=45, pm2_5=20, ozone=30),
+    ]
+
+    windows = find_clean_air_windows(forecast, max_windows=1)
+
+    assert windows[0].start_time == "2026-11-27T13:00"
+    assert "Ozone" in windows[0].note
+    assert "Relative comparison" in windows[0].note
+    assert "not guaranteed safe" in windows[0].note

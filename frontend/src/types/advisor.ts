@@ -17,8 +17,11 @@ export interface AdvisorResponseBase {
 
 export interface RoutineResponse extends AdvisorResponseBase {
   headline: string;
+  schedule_date: string;
+  schedule_day: "today" | "tomorrow";
   best_outdoor_window_summary: string;
   schedule: {
+    daypart: "Morning" | "Afternoon" | "Evening";
     time_window: string;
     activity: string;
     emission_saving_tip: string;
@@ -29,7 +32,7 @@ export interface RoutineResponse extends AdvisorResponseBase {
 }
 
 export interface IndoorResponse extends AdvisorResponseBase {
-  ventilation_decision: "seal_and_filter" | "brief_cross_ventilation" | "safe_to_ventilate";
+  ventilation_decision: "seal_and_filter" | "brief_cross_ventilation" | "relative_lower_pollution_window" | "data_unavailable";
   ventilation_summary: string;
   actions: {
     title: string;
