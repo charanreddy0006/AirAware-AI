@@ -6,6 +6,7 @@ export interface DataProvenance {
   observed_at: string | null;
   fetched_at: string;
   is_cached: boolean;
+  is_stale?: boolean;
   station_note: string;
 }
 

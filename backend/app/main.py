@@ -38,6 +38,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         maxsize=256,
         ttl_seconds=settings.TELEMETRY_CACHE_TTL_SECONDS,
     )
+    stale_telemetry_cache: TTLStore[AirQualityReport] = TTLStore(
+        maxsize=256,
+        ttl_seconds=86400,
+    )
     geocoding_cache: TTLStore[LocationSearchResponse] = TTLStore(
         maxsize=256,
         ttl_seconds=settings.TELEMETRY_CACHE_TTL_SECONDS,
@@ -47,6 +51,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         geocoding_provider=open_meteo_client,
         air_quality_provider=open_meteo_client,
         telemetry_cache=telemetry_cache,
+        stale_telemetry_cache=stale_telemetry_cache,
         geocoding_cache=geocoding_cache,
     )
     app.state.advisor_service = GeminiAdvisorService(

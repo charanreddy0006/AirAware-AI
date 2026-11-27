@@ -1,10 +1,16 @@
 """Mocked integration tests for Open-Meteo geocoding, air-quality, caching, and failures."""
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+
 import httpx
 import pytest
 import respx
 from fastapi.testclient import TestClient
 
+from app.clients.open_meteo import OpenMeteoClient
 from app.core.config import Settings
 from app.main import create_app
 
@@ -251,3 +257,173 @@ def test_upstream_failure_returns_503_without_fabricating_data() -> None:
     body = response.json()
     assert body["error"]["code"] == "upstream_unavailable"
     assert aq_route.call_count == 3  # 1 initial + 2 retries
+
+
+@respx.mock
+def test_429_retries_after_and_recovers() -> None:
+    """A 429 is retried after the provider delay without failing a recoverable request."""
+    settings = Settings()
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "0"}),
+            httpx.Response(200, json=_sample_aq_payload()),
+        ]
+    )
+    respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        return_value=httpx.Response(200, json=_sample_weather_payload())
+    )
+    with TestClient(create_app(settings=settings)) as client:
+        response = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
+    assert response.status_code == 200
+    assert response.json()["current_us_aqi"] == 83
+    assert aq_route.call_count == 2
+
+
+@respx.mock
+def test_429_without_cache_returns_retryable_friendly_error() -> None:
+    """Exhausted 429 retries return a clear service response and retry guidance."""
+    settings = Settings()
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        return_value=httpx.Response(429, headers={"Retry-After": "0"})
+    )
+    respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        return_value=httpx.Response(200, json=_sample_weather_payload())
+    )
+    with TestClient(create_app(settings=settings)) as client:
+        response = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "2"
+    assert "temporarily unavailable" in response.json()["error"]["message"]
+    assert response.json()["error"]["details"]["retry_after_seconds"] == 2
+    assert aq_route.call_count == 3
+
+
+@respx.mock
+def test_long_retry_after_is_returned_without_sleeping_or_retrying() -> None:
+    """Long provider cooldowns are surfaced promptly rather than tying up a request."""
+    settings = Settings()
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        return_value=httpx.Response(429, headers={"Retry-After": "120"})
+    )
+    respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        return_value=httpx.Response(200, json=_sample_weather_payload())
+    )
+    with TestClient(create_app(settings=settings)) as client:
+        response = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "120"
+    assert aq_route.call_count == 1
+
+
+def test_retry_after_http_date_is_parsed() -> None:
+    """HTTP-date Retry-After values are converted to a non-negative delay."""
+    value = format_datetime(datetime.now(UTC) + timedelta(seconds=60), usegmt=True)
+    parsed = OpenMeteoClient._parse_retry_after(value)
+    assert parsed is not None
+    assert 58 <= parsed <= 60
+
+
+@respx.mock
+def test_stale_telemetry_is_returned_with_original_timestamp_on_failure() -> None:
+    """Expired telemetry remains useful during an outage and is explicitly marked stale."""
+    settings = Settings()
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_aq_payload()),
+            httpx.Response(429, headers={"Retry-After": "0"}),
+            httpx.Response(429, headers={"Retry-After": "0"}),
+            httpx.Response(429, headers={"Retry-After": "0"}),
+        ]
+    )
+    weather_route = respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_weather_payload()),
+            httpx.Response(429, headers={"Retry-After": "0"}),
+            httpx.Response(429, headers={"Retry-After": "0"}),
+            httpx.Response(429, headers={"Retry-After": "0"}),
+        ]
+    )
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        first = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
+        original_fetched_at = first.json()["current_provenance"]["fetched_at"]
+        app.state.telemetry_cache.clear()  # Exercise the stale-only path deterministically.
+        stale = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
+    assert stale.status_code == 200
+    data = stale.json()
+    assert data["current_provenance"]["is_cached"] is True
+    assert data["current_provenance"]["is_stale"] is True
+    assert data["forecast_provenance"]["is_stale"] is True
+    assert data["current_provenance"]["fetched_at"] == original_fetched_at
+    assert 2 <= aq_route.call_count <= 4
+    assert 2 <= weather_route.call_count <= 4
+
+
+@respx.mock
+def test_concurrent_identical_dashboard_requests_share_upstream_calls() -> None:
+    """Identical requests in flight are coalesced to one AQ and one weather request."""
+    settings = Settings()
+
+    async def delayed_aq(_: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, json=_sample_aq_payload())
+
+    async def delayed_weather(_: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, json=_sample_weather_payload())
+
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(side_effect=delayed_aq)
+    weather_route = respx.get(settings.OPEN_METEO_WEATHER_URL).mock(side_effect=delayed_weather)
+    with TestClient(create_app(settings=settings)) as client, ThreadPoolExecutor(
+        max_workers=4
+    ) as pool:
+        responses = list(
+            pool.map(
+                lambda _: client.get(
+                    "/api/air-quality", params={"lat": 22.30, "lon": 70.80}
+                ),
+                range(4),
+            )
+        )
+    assert all(response.status_code == 200 for response in responses)
+    assert aq_route.call_count == 1
+    assert weather_route.call_count == 1
+
+
+@respx.mock
+def test_upstream_concurrency_is_bounded_across_locations() -> None:
+    """Separate dashboard loads cannot exceed the shared Open-Meteo request limit."""
+    settings = Settings()
+    active = 0
+    peak_active = 0
+
+    async def delayed_response(payload: dict) -> httpx.Response:
+        nonlocal active, peak_active
+        active += 1
+        peak_active = max(peak_active, active)
+        await asyncio.sleep(0.04)
+        active -= 1
+        return httpx.Response(200, json=payload)
+
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        side_effect=lambda _: delayed_response(_sample_aq_payload())
+    )
+    weather_route = respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        side_effect=lambda _: delayed_response(_sample_weather_payload())
+    )
+    with TestClient(create_app(settings=settings)) as client, ThreadPoolExecutor(
+        max_workers=5
+    ) as pool:
+        responses = list(
+            pool.map(
+                lambda index: client.get(
+                    "/api/air-quality",
+                    params={"lat": 20.0 + index, "lon": 70.0 + index},
+                ),
+                range(5),
+            )
+        )
+    assert all(response.status_code == 200 for response in responses)
+    assert aq_route.call_count == 5
+    assert weather_route.call_count == 5
+    assert 1 < peak_active <= 4

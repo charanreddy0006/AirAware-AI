@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiClientError, fetchAirQuality } from "../api/client";
 import type { AirQualityReport, LocationResult } from "../types/airQuality";
 
@@ -45,6 +45,7 @@ export function useAirQualityDashboard() {
   const [error, setError] = useState<string | null>(null);
   const [stale, setStale] = useState(false);
   const [refreshTick, setRefreshTick] = useState<number>(0);
+  const requestPending = useRef(false);
 
   const selectLocation = useCallback((next: LocationResult) => {
     setLocation(next);
@@ -56,11 +57,14 @@ export function useAirQualityDashboard() {
   }, []);
 
   const refresh = useCallback(() => {
+    if (requestPending.current) return;
+    requestPending.current = true;
     setRefreshTick((tick) => tick + 1);
   }, []);
 
   useEffect(() => {
     const controller = new AbortController();
+    requestPending.current = true;
     setLoading(true);
     setError(null);
     setStale(false);
@@ -68,8 +72,13 @@ export function useAirQualityDashboard() {
     fetchAirQuality(location, controller.signal)
       .then((data) => {
         setReport(data);
-        setStale(false);
+        const isStale = Boolean(data.current_provenance.is_stale);
+        setStale(isStale);
+        setError(isStale
+          ? "Open-Meteo is temporarily unavailable. Showing the last successful telemetry retrieval."
+          : null);
         setLoading(false);
+        requestPending.current = false;
       })
       .catch((err: unknown) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
@@ -80,6 +89,7 @@ export function useAirQualityDashboard() {
         setError(message);
         setStale(report !== null);
         setLoading(false);
+        requestPending.current = false;
       });
 
     return () => controller.abort();

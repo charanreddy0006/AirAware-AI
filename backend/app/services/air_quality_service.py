@@ -1,5 +1,6 @@
 """Air quality and geocoding orchestration service with 15-minute TTL caching."""
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 
@@ -52,12 +53,16 @@ class AirQualityService:
         geocoding_provider: GeocodingProvider,
         air_quality_provider: AirQualityProvider,
         telemetry_cache: TTLStore[AirQualityReport],
+        stale_telemetry_cache: TTLStore[AirQualityReport] | None = None,
         geocoding_cache: TTLStore[LocationSearchResponse] | None = None,
     ) -> None:
         self._geocoding = geocoding_provider
         self._aq = air_quality_provider
         self._telemetry_cache = telemetry_cache
+        self._stale_telemetry_cache = stale_telemetry_cache
         self._geocoding_cache = geocoding_cache
+        self._inflight: dict[str, asyncio.Task[AirQualityReport]] = {}
+        self._inflight_lock = asyncio.Lock()
 
     async def search_locations(self, query: str, count: int = 6) -> LocationSearchResponse:
         """Search cities via geocoding provider, preserving optional short caching."""
@@ -85,23 +90,85 @@ class AirQualityService:
         cache_key = f"aq:{latitude:.4f}:{longitude:.4f}:{timezone}"
         cached = self._telemetry_cache.get(cache_key)
         if cached is not None:
-            return cached.model_copy(
-                update={
-                    "location": cached.location.model_copy(update={"name": location_name}),
-                    "current_provenance": cached.current_provenance.model_copy(
-                        update={"is_cached": True}
-                    ),
-                    "forecast_provenance": cached.forecast_provenance.model_copy(
-                        update={"is_cached": True}
-                    ),
-                }
-            )
+            return self._with_cache_provenance(cached, location_name)
 
-        raw = await self._aq.fetch_air_quality_and_weather(
-            latitude=latitude,
-            longitude=longitude,
-            timezone=timezone,
+        async with self._inflight_lock:
+            # Recheck after acquiring the lock so a just-completed request is reused.
+            cached = self._telemetry_cache.get(cache_key)
+            if cached is not None:
+                return self._with_cache_provenance(cached, location_name)
+            task = self._inflight.get(cache_key)
+            if task is None:
+                task = asyncio.create_task(
+                    self._fetch_and_cache(cache_key, latitude, longitude, timezone, location_name)
+                )
+                self._inflight[cache_key] = task
+                task.add_done_callback(
+                    lambda completed: asyncio.create_task(
+                        self._remove_inflight(cache_key, completed)
+                    )
+                )
+        try:
+            report = await asyncio.shield(task)
+            return report.model_copy(
+                update={"location": report.location.model_copy(update={"name": location_name})}
+            )
+        finally:
+            if task.done():
+                async with self._inflight_lock:
+                    if self._inflight.get(cache_key) is task:
+                        self._inflight.pop(cache_key, None)
+
+    async def _remove_inflight(
+        self, cache_key: str, task: asyncio.Task[AirQualityReport]
+    ) -> None:
+        async with self._inflight_lock:
+            if self._inflight.get(cache_key) is task:
+                self._inflight.pop(cache_key, None)
+
+    @staticmethod
+    def _with_cache_provenance(report: AirQualityReport, location_name: str) -> AirQualityReport:
+        return report.model_copy(
+            update={
+                "location": report.location.model_copy(update={"name": location_name}),
+                "current_provenance": report.current_provenance.model_copy(
+                    update={"is_cached": True, "is_stale": False}
+                ),
+                "forecast_provenance": report.forecast_provenance.model_copy(
+                    update={"is_cached": True, "is_stale": False}
+                ),
+            }
         )
+
+    async def _fetch_and_cache(
+        self,
+        cache_key: str,
+        latitude: float,
+        longitude: float,
+        timezone: str,
+        location_name: str,
+    ) -> AirQualityReport:
+        try:
+            raw = await self._aq.fetch_air_quality_and_weather(
+                latitude=latitude,
+                longitude=longitude,
+                timezone=timezone,
+            )
+        except Exception:
+            stale = self._stale_telemetry_cache.get(cache_key) if self._stale_telemetry_cache else None
+            if stale is not None:
+                return stale.model_copy(
+                    update={
+                        "location": stale.location.model_copy(update={"name": location_name}),
+                        "current_provenance": stale.current_provenance.model_copy(
+                            update={"is_cached": True, "is_stale": True}
+                        ),
+                        "forecast_provenance": stale.forecast_provenance.model_copy(
+                            update={"is_cached": True, "is_stale": True}
+                        ),
+                    }
+                )
+            raise
         fetched_at = datetime.now(UTC)
         aq_data = raw.get("air_quality") or {}
         weather_data = raw.get("weather") or {}
@@ -116,6 +183,8 @@ class AirQualityService:
             fetched_at=fetched_at,
         )
         self._telemetry_cache.set(cache_key, report)
+        if self._stale_telemetry_cache is not None:
+            self._stale_telemetry_cache.set(cache_key, report)
         return report
 
     def _build_report(

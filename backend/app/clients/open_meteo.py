@@ -1,6 +1,11 @@
 """Async Open-Meteo client for Geocoding, Air Quality, and Weather APIs."""
 
 import asyncio
+import math
+import random
+import time
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -38,15 +43,27 @@ class OpenMeteoClient:
         self._http = http_client
         self._settings = settings
         self._max_retries = max_retries
+        self._request_semaphore = asyncio.Semaphore(4)
+        self._backoff_lock = asyncio.Lock()
+        self._retry_not_before = 0.0
 
     async def _get_json(self, url: str, params: dict[str, Any], provider: str) -> dict[str, Any]:
         """Perform an async GET request with bounded retries on transient failures."""
-        last_error: Exception | None = None
+        retry_after_seconds: int | None = None
 
         for attempt in range(self._max_retries + 1):
             try:
-                response = await self._http.get(url, params=params)
+                async with self._request_semaphore:
+                    await self._check_shared_cooldown(provider)
+                    response = await self._http.get(url, params=params)
                 if response.status_code in _RETRYABLE_STATUS_CODES:
+                    if response.status_code == 429:
+                        retry_after_seconds = self._parse_retry_after(
+                            response.headers.get("Retry-After")
+                        )
+                        await self._set_shared_cooldown(
+                            retry_after_seconds if retry_after_seconds is not None else 1
+                        )
                     raise httpx.HTTPStatusError(
                         f"Transient upstream status {response.status_code}",
                         request=response.request,
@@ -66,22 +83,65 @@ class OpenMeteoClient:
             except UpstreamUnavailableError:
                 raise
             except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPStatusError) as exc:
-                last_error = exc
                 if (
                     isinstance(exc, httpx.HTTPStatusError)
                     and exc.response.status_code not in _RETRYABLE_STATUS_CODES
                 ):
                     break
+                if retry_after_seconds is not None and retry_after_seconds > 2:
+                    # Return promptly for long provider delays; the caller gets an explicit
+                    # Retry-After header instead of holding a request open for minutes.
+                    break
                 if attempt < self._max_retries:
-                    await asyncio.sleep(0.25 * (2**attempt))
-            except (httpx.HTTPError, ValueError) as exc:
-                last_error = exc
+                    backoff = min(8.0, 0.5 * (2**attempt)) * random.uniform(0.8, 1.2)
+                    delay = max(backoff, float(retry_after_seconds or 0))
+                    if retry_after_seconds is not None:
+                        delay += random.uniform(0.1, 0.5)
+                    await asyncio.sleep(delay)
+            except (httpx.HTTPError, ValueError):
                 break
 
+        delay = retry_after_seconds or 2
         raise UpstreamUnavailableError(
             provider,
-            f"Unable to retrieve live data from {provider}: {last_error}",
+            f"{provider} is temporarily unavailable. Please retry in about {delay} seconds.",
+            retry_after_seconds=delay,
         )
+
+    @staticmethod
+    def _parse_retry_after(value: str | None) -> int | None:
+        """Parse Retry-After as seconds or an HTTP date, avoiding negative delays."""
+        if not value:
+            return None
+        try:
+            return max(0, int(float(value)))
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(value)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=UTC)
+                return max(0, int((retry_at - datetime.now(UTC)).total_seconds()))
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+    async def _set_shared_cooldown(self, delay_seconds: int) -> None:
+        """Share a provider cooldown so queued requests do not immediately retry together."""
+        async with self._backoff_lock:
+            self._retry_not_before = max(
+                self._retry_not_before,
+                time.monotonic() + max(0, delay_seconds),
+            )
+
+    async def _check_shared_cooldown(self, provider: str) -> None:
+        async with self._backoff_lock:
+            delay = self._retry_not_before - time.monotonic()
+        if delay > 0:
+            remaining = math.ceil(delay)
+            raise UpstreamUnavailableError(
+                provider,
+                f"Open-Meteo is temporarily rate-limited. Please retry in about {remaining} seconds.",
+                retry_after_seconds=remaining,
+            )
 
     async def search_locations(self, query: str, count: int = 6) -> list[LocationResult]:
         """Query Open-Meteo Geocoding API and normalize matching cities."""
@@ -141,16 +201,27 @@ class OpenMeteoClient:
             "timezone": timezone,
         }
 
-        aq_payload, weather_payload = await asyncio.gather(
-            self._get_json(
-                self._settings.OPEN_METEO_AIR_QUALITY_URL,
-                params=aq_params,
-                provider="Open-Meteo Air Quality",
+        tasks = (
+            asyncio.create_task(
+                self._get_json(
+                    self._settings.OPEN_METEO_AIR_QUALITY_URL,
+                    params=aq_params,
+                    provider="Open-Meteo Air Quality",
+                )
             ),
-            self._get_json(
-                self._settings.OPEN_METEO_WEATHER_URL,
-                params=weather_params,
-                provider="Open-Meteo Weather",
+            asyncio.create_task(
+                self._get_json(
+                    self._settings.OPEN_METEO_WEATHER_URL,
+                    params=weather_params,
+                    provider="Open-Meteo Weather",
+                )
             ),
         )
+        try:
+            aq_payload, weather_payload = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         return {"air_quality": aq_payload, "weather": weather_payload}

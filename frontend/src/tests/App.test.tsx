@@ -161,6 +161,55 @@ describe("AirAware AI Phase 3 Dashboard", () => {
     expect(screen.queryByText(/Retrieved live/)).not.toBeInTheDocument();
   });
 
+  it("clearly labels backend stale-cache responses", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => buildSampleReport({
+          current_provenance: {
+            ...buildSampleReport().current_provenance,
+            is_cached: true,
+            is_stale: true,
+          },
+          forecast_provenance: {
+            ...buildSampleReport().forecast_provenance,
+            is_cached: true,
+            is_stale: true,
+          },
+        }),
+      })
+    );
+
+    render(<App />);
+
+    expect(await screen.findByText(/Showing Stale Data/)).toBeInTheDocument();
+    expect(screen.getByText(/last successful telemetry retrieval/i)).toBeInTheDocument();
+    expect(screen.getByText(/Stale cached forecast/)).toBeInTheDocument();
+    expect(screen.queryByText(/Retrieved live/)).not.toBeInTheDocument();
+  });
+
+  it("collapses repeated refresh clicks while a request is in flight", async () => {
+    let resolveRefresh: ((response: Response) => void) | undefined;
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => buildSampleReport() })
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => {
+        resolveRefresh = resolve;
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    expect(await screen.findByText("168")).toBeInTheDocument();
+
+    const refresh = screen.getByRole("button", { name: "Refresh air quality data" });
+    fireEvent.click(refresh);
+    fireEvent.click(refresh);
+    fireEvent.click(refresh);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    resolveRefresh?.({ ok: true, json: async () => buildSampleReport() } as Response);
+  });
+
   it("searches cities and fetches selected city AQI", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);

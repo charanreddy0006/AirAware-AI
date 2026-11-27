@@ -22,6 +22,7 @@ class DataProvenance(BaseModel):
     )
     fetched_at: datetime = Field(..., description="UTC timestamp when the backend retrieved data.")
     is_cached: bool = Field(default=False, description="Whether served from backend TTL cache.")
+    is_stale: bool = Field(default=False, description="Whether the cache TTL expired before this response was served.")
     station_note: str = Field(
         default=(
             "Values are gridded atmospheric model estimates/forecasts from Open-Meteo; "

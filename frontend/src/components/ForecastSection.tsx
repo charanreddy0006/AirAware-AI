@@ -59,7 +59,7 @@ export function ForecastSection({
             </span>
           </div>
           <p className="text-xs text-[#777A70] mt-1">{provenance.station_note}</p>
-          <p className="text-[11px] text-[#777A70] mt-1">Times shown in {timezone} local time · Last retrieved {new Date(provenance.fetched_at).toLocaleString()} · {provenance.is_cached ? "Cached" : "Live"}</p>
+          <p className="text-[11px] text-[#777A70] mt-1">Times shown in {timezone} local time · Last retrieved {new Date(provenance.fetched_at).toLocaleString()} · {provenance.is_stale ? "Stale cached forecast" : provenance.is_cached ? "Cached" : "Live"}</p>
         </div>
 
         <div className="inline-flex rounded border border-[#E2E1D9] bg-white p-0.5 self-start shrink-0">
