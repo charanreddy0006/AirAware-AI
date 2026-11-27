@@ -1,14 +1,20 @@
 """Application settings loaded safely from environment variables."""
 
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _default_app_env() -> str:
+    """Default to production on Render while keeping local runs in development."""
+    return "production" if os.getenv("RENDER", "").strip().lower() == "true" else "development"
 
 
 class Settings(BaseSettings):
@@ -21,7 +27,7 @@ class Settings(BaseSettings):
     )
 
     APP_NAME: str = "AirAware AI"
-    APP_ENV: str = "development"
+    APP_ENV: str = Field(default_factory=_default_app_env)
     APP_VERSION: str = "0.1.0"
     DEBUG: bool = False
 

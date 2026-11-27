@@ -7,6 +7,31 @@ from app.core.config import Settings
 from app.main import create_app
 
 
+def test_app_environment_defaults_to_render_production_and_local_development(monkeypatch) -> None:
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.delenv("RENDER", raising=False)
+
+    local_settings = Settings(_env_file=None)
+
+    monkeypatch.setenv("RENDER", "true")
+    render_settings = Settings(_env_file=None)
+
+    assert local_settings.APP_ENV == "development"
+    assert local_settings.DEBUG is False
+    assert render_settings.APP_ENV == "production"
+    assert render_settings.DEBUG is False
+
+
+def test_explicit_production_environment_values_are_loaded(monkeypatch) -> None:
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("DEBUG", "false")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.APP_ENV == "production"
+    assert settings.DEBUG is False
+
+
 @pytest.mark.parametrize(
     "cors_value",
     [
