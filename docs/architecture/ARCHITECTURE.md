@@ -107,7 +107,7 @@ Location and household data are supplied as context, not authority to alter syst
 Validation happens in layers:
 
 1. FastAPI parses the request into Pydantic input models. Coordinates, lengths, profile fields, chat question, and message history have schema constraints.
-2. Backend routes retrieve telemetry for the specified location before most feature calls. Cross-city chat resolves and retrieves the named city's separate report.
+2. Backend routes retrieve telemetry for the specified location. If every provider source is unavailable, indoor guidance, the explainer, and chat receive an explicit all-null/unavailable report; the planner returns a forecast-unavailable error rather than inventing a schedule. Cross-city chat resolves and retrieves the named city's separate report.
 3. Gemini returns JSON in the endpoint's structured response schema. `model_validate_json` parses that text into the required Pydantic model.
 4. `_validate_grounded_measurements` scans generated strings for measurement/unit and clock-time claims not found in the allowed supplied telemetry values/times.
 5. Feature-specific checks ensure all six explanation labels are present; the planner uses server-approved schedule date/dayparts/time windows and chronology; indoor text rejects numeric and time claims about unmeasured indoor conditions.
@@ -121,7 +121,7 @@ Validation does not guarantee every qualitative sentence is factually correct. T
 - Open-Meteo retries are bounded. The client retries status codes 429, 500, 502, 503, and 504 with exponential backoff and jitter; it parses `Retry-After` seconds or HTTP dates and shares a cooldown across the client. A long retry delay is returned promptly instead of holding a request open.
 - Gemini missing configuration is HTTP 503. Quota exhaustion is translated to HTTP 429; timeout is HTTP 504; invalid structured output, grounding violations, and other upstream model failures are explicit gateway errors.
 - Pydantic request failures use FastAPI's 422 validation response. Domain errors carry a stable error code and safe message.
-- A telemetry refresh failure returns a stale report if the stale cache still holds an earlier success. Its provenance is marked cached and stale, and its prior retrieval timestamp is preserved. Without a stale entry, the API returns an unavailable response rather than inventing data.
+- A source refresh failure uses that source's stale snapshot if present while retaining a healthy source independently. Provenance is marked cached/stale and the original successful retrieval timestamp is preserved. Missing AQ or weather values remain unavailable; if both sources are missing, the dashboard API returns an upstream-unavailable response rather than inventing data.
 - The frontend dashboard distinguishes loading, error, cached, stale, and unavailable states; AI panels expose loading, empty, error/retry, and success states.
 
 ## 12. Caching and rate-limit resilience
@@ -130,14 +130,19 @@ The app creates bounded in-process TTL stores during FastAPI startup:
 
 | Store | Default lifetime | Purpose |
 | --- | ---: | --- |
-| Current telemetry | 900 seconds (15 minutes) | Reuse report for the same coordinates/timezone while fresh. |
+| AQ source telemetry | 900 seconds (15 minutes) | Reuse AQ readings/forecast for the normalized coordinates and timezone. |
+| Weather source telemetry | 900 seconds (15 minutes) | Reuse weather/dispersion telemetry independently from AQ. |
+| Combined telemetry report | 900 seconds (15 minutes) | Reuse only a complete report assembled from available, fresh AQ and weather sources. Partial or stale reports are never inserted. |
+| Stale AQ source | 86,400 seconds (24 hours) | Last-known-good AQ fallback after refresh failure, marked stale with original retrieval time. |
+| Stale weather source | 86,400 seconds (24 hours) | Last-known-good weather fallback after refresh failure, marked stale with original retrieval time. |
 | Geocoding | 900 seconds (15 minutes) | Reuse results for a normalized query/count. |
-| Stale telemetry | 86,400 seconds (24 hours) | Fallback report after a failed refresh, marked stale. |
 | Successful AI output | 1,800 seconds (30 minutes) | Reuse feature responses keyed by feature and canonicalized context. |
 
-Concurrent identical telemetry requests share an in-flight `asyncio.Task`. The upstream HTTP client limits active requests to four. A 429 response sets a shared `Retry-After`/cooldown so requests queued behind it do not immediately form a retry burst. The advisor routes use the configured `AI_RATE_LIMIT` (default `15/minute`) through slowapi.
+The backend cache key uses coordinates rounded to four decimal places and the requested timezone, consistently across AQ, weather, and combined reports. Each source is fetched only when its own fresh cache misses; a failure in one source does not force a refetch of the healthy source. Concurrent identical dashboard requests share an in-flight `asyncio.Task`. The upstream HTTP client limits active requests to four. A 429 response sets a shared `Retry-After`/cooldown so queued work does not form a retry burst. The browser coalesces refresh clicks in one dashboard hook and persists the provider cooldown across page reloads and same-origin tabs. The advisor routes use the configured `AI_RATE_LIMIT` (default `15/minute`) through slowapi.
 
-All caches, in-flight coordination, cooldown state, and rate-limit state are process-local. They reset on restart and are not shared between workers or Render instances. The current Blueprint creates one API service; adding multiple workers or instances would require a shared cache and limiter store for cross-process consistency.
+The frontend validates API reports before accepting them and stores up to 12 last-known-good snapshots in `localStorage`, keyed by the normalized request coordinates and timezone (four decimal places, matching the backend report key). AQ and weather are merged independently only when an incoming source has an equal or newer successful retrieval timestamp. Missing sources keep the prior source values with the original timestamp and explicit stale status. A snapshot restored after a browser reload is always marked cached and stale until the API revalidates it. By default, source values older than 24 hours are cleared and explicitly marked expired; `VITE_TELEMETRY_CACHE_MAX_AGE_HOURS` may configure 1–168 hours. The original retrieval time is preserved as provenance. The provider cooldown is also persisted on that origin to prevent reloads and other same-origin tabs from immediately retrying an upstream restriction. Malformed/past/out-of-range cooldown timestamps are discarded; valid long provider delays remain respected. Browser snapshots stay on that browser/device and can be cleared by the user; they do not synchronize between users.
+
+All backend source/combined/geocoding/AI caches, in-flight coordination, cooldown state, and rate-limit state are process-local. They reset on Render restart and are not shared between workers or instances. Render's filesystem is not used for persistence. The browser snapshot can preserve display continuity after a restart for the same browser/location, but a new browser or user has no previous data. The current Blueprint runs one API service; multiple workers or instances would require a shared cache and limiter store for cross-process consistency. No paid cache service or new credentials were added.
 
 ## 13. Security and secrets management
 
@@ -155,7 +160,7 @@ The root [`render.yaml`](../../render.yaml) defines two Render deployment servic
 - `airaware-ai-api`: Python web service rooted at `backend/`, installs `requirements.txt`, starts Uvicorn on Render's `$PORT`, and uses `/api/health` as health-check path. The Blueprint sets production environment values and configures `GEMINI_API_KEY` as a non-synced secret that an operator must provide.
 - `airaware-ai-web`: static service rooted at `frontend/`, runs `npm ci && npm run build`, publishes `dist`, and receives the public backend origin through `VITE_API_BASE_URL`.
 
-The backend gets the allowed frontend origin through `CORS_ORIGINS`. The health endpoint checks application availability, not upstream readiness. There is no database or sensor service in this deployment. `localStorage` holds profile/location preferences; process memory holds TTL caches and rate-limiter state. Free Render services may sleep and have ephemeral local files; this limitation is documented in the root README.
+The backend gets the allowed frontend origin through `CORS_ORIGINS`. The health endpoint checks application availability, not upstream readiness. There is no database or sensor service in this deployment. `localStorage` holds profile/location preferences, per-location last-known-good telemetry, and the provider cooldown; process memory holds backend TTL caches and rate-limiter state. Free Render services may sleep and have ephemeral local files; no filesystem persistence is assumed.
 
 ## 15. End-to-end request lifecycle
 
@@ -166,6 +171,7 @@ sequenceDiagram
   autonumber
   actor User
   participant Browser as React + TypeScript browser
+  participant BrowserCache as Location-keyed browser localStorage
   participant Router as FastAPI route
   participant Service as AirQualityService
   participant Cache as Process-local TTL stores
@@ -192,31 +198,41 @@ sequenceDiagram
   Service-->>Router: location results
   Router-->>Browser: JSON location results
   User->>Browser: Select location / load dashboard
+  Browser->>BrowserCache: restore matching last-known-good snapshot (if present)
+  Browser-->>User: display restored data as stale while revalidating
   Browser->>Router: GET /api/air-quality?lat&lon&timezone&name
   Router->>Service: get_air_quality_report(...)
   Service->>Cache: lookup fresh telemetry
   alt fresh cache hit
     Cache-->>Service: cached report, marked cached
   else cache miss
-    Service->>Client: fetch_air_quality_and_weather(...)
-    par provider requests run concurrently
-      Client->>AQ: current + hourly AQI/pollutants
-      AQ-->>Client: modeled estimates + forecast
+    Service->>Cache: lookup independent AQ and weather source snapshots
+    par only missing/expired sources are requested
+      Service->>Client: fetch AQ current + hourly forecast (when needed)
+      Client->>AQ: request AQ data
+      AQ-->>Client: modeled estimates + forecast or provider error
+      Client-->>Service: AQ result
     and
-      Client->>Weather: current + hourly weather
-      Weather-->>Client: modeled weather + forecast
+      Service->>Client: fetch weather current + hourly forecast (when needed)
+      Client->>Weather: request weather data
+      Weather-->>Client: modeled weather + forecast or provider error
+      Client-->>Service: weather result
     end
-    Client-->>Service: provider payloads
     Service->>Analytics: normalize and derive summary analytics
     Analytics-->>Service: report with deterministic fields
-    Service->>Cache: save fresh and stale-fallback copies
+    Service->>Cache: retain each successful source independently
+    opt both sources available and fresh
+      Service->>Cache: save short-lived combined report
+    end
   end
-  opt refresh fails and stale copy exists
-    Service->>Cache: lookup stale telemetry
-    Cache-->>Service: previous report, marked cached and stale
+  opt one source refresh fails and its stale copy exists
+    Service->>Cache: lookup that source's stale snapshot
+    Cache-->>Service: retain source, original timestamp, stale status
   end
   Service-->>Router: telemetry + provenance
   Router-->>Browser: report JSON
+  Browser->>Browser: validate and merge per-source last-known-good values
+  Browser->>BrowserCache: persist validated report by request coordinates/timezone
   Browser-->>User: dashboard, timestamps, data/cache status
 
   User->>Browser: Request a planner, indoor guide, explainer, or chat answer

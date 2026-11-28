@@ -498,7 +498,9 @@ def test_long_rate_limit_stale_fallback_preserves_data_timestamp_and_retry_after
     data = stale.json()
     assert stale.status_code == 200
     assert stale.headers["x-provider-rate-limited"] == "true"
-    assert 59900 <= int(stale.headers["retry-after"]) <= 59964
+    # The endpoint returns the rounded-up remaining cooldown; local test/runtime
+    # scheduling can cross the next wall-clock second after the provider response.
+    assert 59900 <= int(stale.headers["retry-after"]) <= 59965
     assert data["current_us_aqi"] == original["current_us_aqi"] == 83
     assert data["weather"]["temperature_c"] == original["weather"]["temperature_c"]
     assert data["current_provenance"]["fetched_at"] == original["current_provenance"]["fetched_at"]

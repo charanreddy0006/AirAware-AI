@@ -234,6 +234,10 @@ class AirQualityService:
                     self._stale_weather_cache.set(cache_key, snapshot)
 
         if aq_snapshot is None and weather_snapshot is None:
+            if aq_failure is not None and self._is_rate_limit_error(aq_failure):
+                raise aq_failure
+            if weather_failure is not None and self._is_rate_limit_error(weather_failure):
+                raise weather_failure
             if aq_failure is not None:
                 raise aq_failure
             if weather_failure is not None:

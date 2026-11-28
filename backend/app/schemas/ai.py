@@ -4,7 +4,16 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.schemas.common import DataProvenance
 from app.schemas.profile import HouseholdProfile
+
+
+class AdvisorTelemetryProvenance(BaseModel):
+    """Server-owned source freshness supplied alongside generated guidance."""
+
+    current: DataProvenance
+    forecast: DataProvenance
+    weather: DataProvenance | None = None
 
 
 class AdvisorLocationRequest(BaseModel):
@@ -41,6 +50,7 @@ class DailyRoutineResponse(BaseModel):
     disclaimer: str
     model_used: str = "gemini"
     is_cached: bool = False
+    telemetry_provenance: AdvisorTelemetryProvenance | None = None
 
 
 class DailyRoutineDraftBlock(BaseModel):
@@ -91,6 +101,7 @@ class IndoorGuideResponse(BaseModel):
     disclaimer: str
     model_used: str = "gemini"
     is_cached: bool = False
+    telemetry_provenance: AdvisorTelemetryProvenance | None = None
 
 
 class PollutantExplanationItem(BaseModel):
@@ -113,6 +124,7 @@ class PollutionExplanationResponse(BaseModel):
     disclaimer: str
     model_used: str = "gemini"
     is_cached: bool = False
+    telemetry_provenance: AdvisorTelemetryProvenance | None = None
 
 
 class ChatMessage(BaseModel):
@@ -138,3 +150,4 @@ class AdvisorChatResponse(BaseModel):
     disclaimer: str
     model_used: str = "gemini"
     is_cached: bool = False
+    telemetry_provenance: AdvisorTelemetryProvenance | None = None

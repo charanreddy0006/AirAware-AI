@@ -8,6 +8,7 @@ export interface DataProvenance {
   is_available?: boolean;
   is_cached: boolean;
   is_stale?: boolean;
+  is_expired?: boolean;
   rate_limited?: boolean;
   station_note: string;
 }

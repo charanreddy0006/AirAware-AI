@@ -5,10 +5,11 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api.routes.advisor import _requested_city, _resolve_chat_report
+from app.api.routes.advisor import _advisor_telemetry, _requested_city, _resolve_chat_report
 from app.core.config import Settings
-from app.core.exceptions import AirAwareError
+from app.core.exceptions import AirAwareError, UpstreamUnavailableError
 from app.main import create_app
+from app.schemas.ai import AdvisorLocationRequest
 
 
 @pytest.mark.parametrize("path", ["routine", "indoor", "explain", "chat"])
@@ -28,6 +29,39 @@ def test_advisor_route_reports_missing_key_without_crashing(path: str) -> None:
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "ai_not_configured"
     assert "GEMINI_API_KEY" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_advisor_telemetry_fallback_is_null_and_has_provider_provenance() -> None:
+    class UnavailableTelemetry:
+        async def get_air_quality_report(self, **kwargs):
+            raise UpstreamUnavailableError(
+                "Open-Meteo Air Quality",
+                "Open-Meteo is temporarily rate-limiting environmental data requests.",
+                retry_after_seconds=59964,
+                rate_limited=True,
+            )
+
+    report = await _advisor_telemetry(
+        AdvisorLocationRequest(
+            latitude=22.3,
+            longitude=70.8,
+            location_name="Rajkot",
+            timezone="Asia/Kolkata",
+        ),
+        UnavailableTelemetry(),
+    )
+
+    assert report.location.name == "Rajkot"
+    assert report.current_us_aqi is None
+    assert report.category == "Unavailable"
+    assert report.pollutants.pm2_5 is None
+    assert report.current_provenance.is_available is False
+    assert report.current_provenance.fetched_at is None
+    assert report.current_provenance.rate_limited is True
+    assert report.weather.temperature_c is None
+    assert report.weather_provenance is not None
+    assert report.weather_provenance.is_available is False
 
 
 def test_chat_location_parser_handles_ordinary_city_questions_and_non_location_phrases() -> None:

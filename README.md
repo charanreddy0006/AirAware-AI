@@ -101,6 +101,7 @@ flowchart LR
   Cache[Process-local TTL caches]
   Gemini[Google Gemini via official Gen AI SDK]
   Schemas[Pydantic request and response validation]
+  BrowserCache[Browser localStorage: last-known-good telemetry and provider cooldown]
 
   Browser -->|GET location search| API
   API --> Geo
@@ -114,6 +115,7 @@ flowchart LR
   API --> Analytics
   Analytics --> API
   API <--> Cache
+  Browser <--> BrowserCache
   API -->|POST advisor request + profile| Schemas
   Schemas -->|validated context| Gemini
   Gemini -->|structured JSON| Schemas
@@ -189,7 +191,7 @@ The repository preserves the current prompt construction and regression coverage
 1. A user searches for a place or grants location permission. The frontend requests `GET /api/locations/search`; FastAPI validates the query and Open-Meteo Geocoding returns matching place names, coordinates, and timezones.
 2. The selected coordinates and timezone are sent to `GET /api/air-quality`. The backend requests air-quality and weather data from Open-Meteo concurrently, normalizes current values and hourly arrays, and preserves missing fields as `null`.
 3. FastAPI classifies the provider's US AQI, identifies the dominant pollutant from available concentrations, assesses atmospheric stagnation from available weather inputs, and ranks relative lower-pollution intervals across the forecast.
-4. The frontend renders telemetry with provider, data type, fetch time, and live/cached/stale status. Household preferences remain in browser `localStorage` until included in an advisor POST request.
+4. The frontend renders telemetry with provider, data type, fetch time, and live/cached/stale status. It stores a validated last-known-good snapshot per normalized coordinate and timezone in browser `localStorage`; after a reload the saved source data is shown as stale until revalidated. Sources older than the configured display age are blanked and marked expired while their retrieval timestamps are preserved. Household preferences remain in browser `localStorage` until included in an advisor POST request.
 5. For an AI feature, the frontend sends selected coordinates, timezone, location name, and household profile. The backend retrieves matching telemetry; chat may resolve a different explicitly named city and fetch that city's report.
 6. The backend sends the grounded context to Gemini, validates the structured response and any numeric/time claims, adds server-owned provenance metadata, caches successful results in process memory, and returns the response. Errors are surfaced rather than replaced with made-up advice.
 
@@ -211,14 +213,14 @@ The three non-chat advisor routes accept an `AdvisorLocationRequest` JSON body w
 
 ## Reliability, security, and data accuracy
 
-- **Upstream and cache behavior:** Telemetry and geocoding use configured 15-minute TTL caches by default. Advisor results use a 30-minute TTL by default. These are bounded, in-process caches and are cleared on process restart. Identical in-flight telemetry requests are shared; Open-Meteo requests are concurrency-limited. HTTP 429 and transient upstream errors use bounded retries, jitter, and `Retry-After`/shared cooldown handling.
-- **Stale data:** A separate in-memory telemetry store retains successful reports for up to 24 hours for stale fallback. If a refresh fails but a retained report exists, the API marks provenance as cached and stale and preserves the original successful retrieval timestamp. The UI displays this state. Stale readings are not labeled live. If no retained data exists, the request returns an explicit temporary-unavailability error and retry guidance.
+- **Upstream and cache behavior:** AQ and weather have separate bounded 15-minute source caches and separate 24-hour stale fallbacks. A short-lived combined report is cached only when both sources are available and fresh. Identical in-flight dashboard requests are coalesced, each source is refreshed independently, and a healthy source is reused while only the failed or expired source is retried. Open-Meteo HTTP 429 and transient errors use bounded retries, jitter, and shared `Retry-After` cooldown handling; a valid long provider delay is respected.
+- **Last-known-good data:** Successful source retrieval timestamps and provider provenance travel with each source. When a refresh fails, retained data remains visible with its original timestamp and stale label; unavailable readings remain null. The browser keeps up to 12 validated location-keyed reports and the provider cooldown in `localStorage`. Reloaded snapshots are always labeled stale, and a source is replaced only by validated data with an equal or later retrieval timestamp. The default display age is 24 hours, configurable from 1 to 168 hours with `VITE_TELEMETRY_CACHE_MAX_AGE_HOURS`; expired source values are cleared and shown as unavailable without changing their timestamps. Snapshots stay on that device until evicted or cleared and are not shared with other users. This protects the same browser from an empty dashboard when a Render restart clears backend memory.
 - **Modeled data:** Open-Meteo's air-quality service provides gridded atmospheric model estimates and forecasts. AirAware does not connect physical station observations. Model values may not capture street-level variation.
 - **AQI and pollutant calculations:** The current US AQI is supplied by Open-Meteo; application code maps values to US EPA category bands. Dominant pollutant ranking is deterministic and based on concentration-derived sub-indices. Missing inputs are kept unavailable rather than imputed.
 - **No indoor telemetry:** Household preferences are contextual inputs, not sensor readings. Indoor recommendations are clearly described as general guidance based on available outdoor context.
 - **Gemini credentials:** `GEMINI_API_KEY` is loaded only by the backend from `backend/.env` locally or the backend deployment's secret environment. It must never be added to React, a `VITE_*` variable, logs, or source control. `/api/health` reports only whether a key is configured.
 - **Validation and limits:** Request/response schemas use Pydantic; AI routes are rate limited by `AI_RATE_LIMIT`. Timeouts, missing configuration, quota exhaustion, and invalid structured output produce explicit errors. The dashboard remains usable without Gemini, but AI requests then return a configuration message.
-- **Privacy and persistence:** The app has no authentication or server-side profile database. Location/profile preferences use browser `localStorage`; advisor request content is sent to the backend and relevant context is sent to Google Gemini when an AI feature is requested. Avoid entering sensitive personal details in profile notes or chat.
+- **Privacy and persistence:** The app has no authentication or server-side profile database. Location, a modeled telemetry snapshot for that location, provider cooldown, and household preferences use browser `localStorage` on the current device. Browser storage can be cleared and is not synchronized across devices. Advisor request content is sent to the backend and relevant context is sent to Google Gemini when an AI feature is requested. Avoid entering sensitive personal details in profile notes or chat.
 - **Educational use:** The product does not diagnose or prescribe treatment. Follow local official air-quality guidance and consult a qualified professional for health concerns.
 
 ## Local installation
@@ -296,6 +298,7 @@ Copy `backend/.env.example` to the ignored local file `backend/.env`. `.env` fil
 | `OPEN_METEO_GEOCODING_URL` | Backend | Geocoding API endpoint; default is Open-Meteo's public endpoint. |
 | `OPEN_METEO_429_COOLDOWN_SECONDS` | Backend | Application cooldown for missing/malformed or short transient 429 responses; default `180`, allowed range `120`–`300`. Longer explicit provider `Retry-After` values are preserved. |
 | `VITE_API_BASE_URL` | Frontend build | Public backend origin for deployed builds. Leave empty locally to use Vite's `/api` proxy. Never put credentials here; Vite variables are embedded in public JavaScript. |
+| `VITE_TELEMETRY_CACHE_MAX_AGE_HOURS` | Frontend build | Maximum age for displaying locally cached environmental data. Defaults to `24`; valid configuration is 1–168 hours. Older source data is blanked and marked expired while its original retrieval timestamp is retained. |
 
 The root and frontend `.env.example` files document the public frontend API URL; `backend/.env.example` contains placeholders only. No actual credentials belong in any example file.
 
@@ -373,11 +376,12 @@ Then verify CORS for the actual frontend origin, inspect browser network request
 ## Known limitations
 
 - Open-Meteo values are gridded model estimates and forecasts; they are not street-level measurements or physical station observations. Conditions can vary locally.
+- Open-Meteo is the only environmental provider currently integrated. No secondary provider is queried during a rate limit, so an upstream outage can still leave data unavailable where neither the backend nor browser has a last-known-good source snapshot.
 - AirAware has no indoor air-quality sensors. Indoor advice is general guidance contextualized by outdoor telemetry and household preferences.
 - Current AQI and forecast values depend on Open-Meteo availability, coverage, and model updates. Missing provider fields are displayed as unavailable.
 - Lower-pollution intervals are relative forecast comparisons and cannot guarantee safe conditions.
 - Gemini can be unavailable because credentials are missing, a model is inaccessible, quota is exhausted, the service times out, or generated content fails validation. The dashboard remains available, but no synthetic AI replacement is shown.
-- Telemetry, geocoding, AI result caches, in-flight request coordination, and request rate limits are process-local and not persistent or shared across multiple backend workers.
+- Telemetry source caches, stale fallbacks, geocoding and AI result caches, in-flight request coordination, the provider cooldown, and request rate limits are process-local and are not shared across backend workers or Render instances. All backend caches and cooldown state are cleared on restart. The browser's local last-known-good snapshot can bridge a restart only for that same browser and selected location; it is not a server-side or cross-user cache. Snapshots older than the configured display age remain stored only as provenance, are explicitly marked expired, and have their readings removed from the rendered report until a successful refresh.
 - Household preferences are stored in browser `localStorage`; there are no user accounts, cross-device synchronization, or server-side profile storage.
 - `/api/health` is an application health check, not an upstream-provider readiness probe.
 - Free Render web services may sleep while idle; first requests can be delayed by a cold start.

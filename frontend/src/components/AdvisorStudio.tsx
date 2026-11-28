@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowRight, LoaderCircle, Send } from "lucide-react";
 import {
   ApiClientError,
@@ -8,7 +8,7 @@ import {
   requestPollutionExplanation,
 } from "../api/client";
 import type { AirQualityReport, HouseholdProfile, LocationResult } from "../types/airQuality";
-import type { ChatTurn, ExplanationResponse, IndoorResponse, RoutineResponse } from "../types/advisor";
+import type { AdvisorTelemetryProvenance, ChatResponse, ChatTurn, ExplanationResponse, IndoorResponse, RoutineResponse } from "../types/advisor";
 import { advisorRequest } from "../types/advisor";
 
 type Feature = "routine" | "indoor" | "explain" | "chat";
@@ -43,8 +43,24 @@ function ErrorMessage({ message, onRetry }: { message: string; onRetry: () => vo
   );
 }
 
-function ResultMeta({ model, cached }: { model: string; cached: boolean }) {
-  return <p className="mt-5 border-t border-[#E8E6DF] pt-3 text-[11px] text-[#777A70]">Generated with {model}{cached ? " · served from cache" : " · based on the current request"}</p>;
+function TelemetryMeta({ provenance }: { provenance?: AdvisorTelemetryProvenance | null }) {
+  if (!provenance) return null;
+  const sourceState = (item: AdvisorTelemetryProvenance["current"] | null, label: string) => {
+    if (!item) return `${label}: unavailable`;
+    if (item.is_expired) {
+      const timestamp = item.fetched_at ? `, expired (last retrieved ${new Date(item.fetched_at).toLocaleString()})` : ", expired";
+      return `${label}: unavailable${timestamp}`;
+    }
+    if (item.is_available === false) return `${label}: unavailable`;
+    const status = item.is_stale ? "stale cached" : item.is_cached ? "cached" : "retrieved";
+    const timestamp = item.fetched_at ? `, last successful retrieval ${new Date(item.fetched_at).toLocaleString()}` : "";
+    return `${label}: ${status}${timestamp}`;
+  };
+  return <p className="mt-1 text-[10px] leading-4 text-[#777A70]">Telemetry used — {sourceState(provenance.current, "AQ")} · {sourceState(provenance.forecast, "forecast")} · {sourceState(provenance.weather, "weather")}</p>;
+}
+
+function ResultMeta({ model, cached, provenance }: { model: string; cached: boolean; provenance?: AdvisorTelemetryProvenance | null }) {
+  return <div className="mt-5 border-t border-[#E8E6DF] pt-3 text-[11px] text-[#777A70]"><p>Generated with {model}{cached ? " · served from cache" : " · based on the current request"}</p><TelemetryMeta provenance={provenance} /></div>;
 }
 
 export function AdvisorStudio({ location, profile, report }: AdvisorStudioProps) {
@@ -56,25 +72,51 @@ export function AdvisorStudio({ location, profile, report }: AdvisorStudioProps)
   const [explanation, setExplanation] = useState<ExplanationResponse | null>(null);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [question, setQuestion] = useState("");
+  const [chatMeta, setChatMeta] = useState<ChatResponse | null>(null);
+  const requestEpoch = useRef(0);
+  const locationKey = `${location.latitude.toFixed(4)}:${location.longitude.toFixed(4)}:${location.timezone}:${location.name}`;
+
+  useEffect(() => {
+    requestEpoch.current += 1;
+    setBusy(null);
+    setError(null);
+    setRoutine(null);
+    setIndoor(null);
+    setExplanation(null);
+    setTurns([]);
+    setQuestion("");
+    setChatMeta(null);
+  }, [locationKey]);
 
   async function run(feature: Exclude<Feature, "chat">) {
+    const epoch = requestEpoch.current;
     setBusy(feature);
     setError(null);
     try {
       const body = advisorRequest(location, profile);
-      if (feature === "routine") setRoutine(await requestDailyRoutine(body));
-      if (feature === "indoor") setIndoor(await requestIndoorGuide(body));
-      if (feature === "explain") setExplanation(await requestPollutionExplanation(body));
+      if (feature === "routine") {
+        const response = await requestDailyRoutine(body);
+        if (epoch === requestEpoch.current) setRoutine(response);
+      }
+      if (feature === "indoor") {
+        const response = await requestIndoorGuide(body);
+        if (epoch === requestEpoch.current) setIndoor(response);
+      }
+      if (feature === "explain") {
+        const response = await requestPollutionExplanation(body);
+        if (epoch === requestEpoch.current) setExplanation(response);
+      }
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "Could not reach the AirAware advisor service.");
+      if (epoch === requestEpoch.current) setError(err instanceof ApiClientError ? err.message : "Could not reach the AirAware advisor service.");
     } finally {
-      setBusy(null);
+      if (epoch === requestEpoch.current) setBusy(null);
     }
   }
 
   async function ask(questionText = question) {
     const prompt = questionText.trim();
     if (prompt.length < 2 || busy) return;
+    const epoch = requestEpoch.current;
     setBusy("chat");
     setError(null);
     try {
@@ -83,12 +125,15 @@ export function AdvisorStudio({ location, profile, report }: AdvisorStudioProps)
         question: prompt,
         history: turns.slice(-8),
       });
-      setTurns((previous) => [...previous, { role: "user" as const, content: prompt }, { role: "assistant" as const, content: answer.answer }].slice(-12));
-      setQuestion("");
+      if (epoch === requestEpoch.current) {
+        setTurns((previous) => [...previous, { role: "user" as const, content: prompt }, { role: "assistant" as const, content: answer.answer }].slice(-12));
+        setChatMeta(answer);
+        setQuestion("");
+      }
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "Could not reach the AirAware advisor service.");
+      if (epoch === requestEpoch.current) setError(err instanceof ApiClientError ? err.message : "Could not reach the AirAware advisor service.");
     } finally {
-      setBusy(null);
+      if (epoch === requestEpoch.current) setBusy(null);
     }
   }
 
@@ -142,7 +187,7 @@ export function AdvisorStudio({ location, profile, report }: AdvisorStudioProps)
               </article>)}
             </div>
             <BulletList title="Commute and energy" items={routine.commute_and_energy_tips} />
-            <ResultMeta model={routine.model_used} cached={routine.is_cached} />
+            <ResultMeta model={routine.model_used} cached={routine.is_cached} provenance={routine.telemetry_provenance} />
           </div>}
 
           {!busy && active === "indoor" && !indoor && <EmptyPrompt text="Get ventilation, filtration, cooking and dust guidance based on the outdoor conditions. Indoor air is not measured by this app." />}
@@ -154,7 +199,7 @@ export function AdvisorStudio({ location, profile, report }: AdvisorStudioProps)
             </div>
             <BulletList title="Reduce indoor sources" items={indoor.avoid_indoors} />
             <p className="mt-4 text-xs text-[#777A70]">General guidance from outdoor conditions; no indoor sensor readings are available.</p>
-            <ResultMeta model={indoor.model_used} cached={indoor.is_cached} />
+            <ResultMeta model={indoor.model_used} cached={indoor.is_cached} provenance={indoor.telemetry_provenance} />
           </div>}
 
           {!busy && active === "explain" && !explanation && <EmptyPrompt text="Explore all six pollutants in plain language, with current readings clearly separated from general explanations." />}
@@ -168,7 +213,7 @@ export function AdvisorStudio({ location, profile, report }: AdvisorStudioProps)
               </article>)}
             </div>
             <BulletList title="Household considerations" items={explanation.sensitive_group_guidance} />
-            <ResultMeta model={explanation.model_used} cached={explanation.is_cached} />
+            <ResultMeta model={explanation.model_used} cached={explanation.is_cached} provenance={explanation.telemetry_provenance} />
           </div>}
 
           {!busy && active === "chat" && <div className="pt-5">
@@ -189,6 +234,7 @@ export function AdvisorStudio({ location, profile, report }: AdvisorStudioProps)
               <input id="advisor-question" value={question} onChange={(event) => setQuestion(event.target.value)} maxLength={600} minLength={2} placeholder="Ask about your local air…" className="min-w-0 flex-1 border-b border-[#C8C9C0] bg-transparent px-1 py-2 text-sm outline-none placeholder:text-[#9A9C92] focus:border-[#315B46]" />
               <button type="submit" disabled={busy !== null || question.trim().length < 2} className="inline-flex items-center gap-2 bg-[#315B46] px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-50"><Send className="h-3.5 w-3.5" />Ask</button>
             </form>
+            {chatMeta && <ResultMeta model={chatMeta.model_used} cached={chatMeta.is_cached} provenance={chatMeta.telemetry_provenance} />}
           </div>}
 
           {active !== "chat" && (routine || indoor || explanation) && <p className="mt-4 border-t border-[#E8E6DF] pt-3 text-[10px] leading-4 text-[#777A70]">{routine?.disclaimer ?? indoor?.disclaimer ?? explanation?.disclaimer}</p>}

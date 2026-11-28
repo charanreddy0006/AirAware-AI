@@ -65,6 +65,49 @@ def _report() -> AirQualityReport:
     )
 
 
+def _unavailable_report() -> AirQualityReport:
+    report = _report()
+    missing_current = report.current_provenance.model_copy(
+        update={"fetched_at": None, "is_available": False, "is_stale": False}
+    )
+    missing_weather = report.current_provenance.model_copy(
+        update={
+            "provider": "Open-Meteo Weather",
+            "fetched_at": None,
+            "is_available": False,
+            "is_stale": False,
+        }
+    )
+    return report.model_copy(update={
+        "current_us_aqi": None,
+        "current_european_aqi": None,
+        "category": "Unavailable",
+        "severity": "unavailable",
+        "dominant_pollutant": None,
+        "pollutants": PollutantReadings(),
+        "weather": WeatherSnapshot(),
+        "stagnation_risk": AtmosphericStagnationRisk(
+            risk_level="unavailable", summary="Weather telemetry is unavailable.", factors=[]
+        ),
+        "hourly_forecast": [],
+        "clean_air_windows": [],
+        "current_provenance": missing_current,
+        "forecast_provenance": missing_current.model_copy(update={"data_kind": "forecast"}),
+        "weather_provenance": missing_weather,
+    })
+
+
+def _stale_report() -> AirQualityReport:
+    report = _report()
+    current = report.current_provenance.model_copy(update={"is_cached": True, "is_stale": True})
+    weather = current.model_copy(update={"provider": "Open-Meteo Weather"})
+    return report.model_copy(update={
+        "current_provenance": current,
+        "forecast_provenance": current.model_copy(update={"data_kind": "forecast"}),
+        "weather_provenance": weather,
+    })
+
+
 def _routine_payload() -> dict:
     return {
         "headline": "A measured pace for today",
@@ -229,6 +272,134 @@ async def test_chat_grounding_allows_backend_resolved_city_telemetry() -> None:
     assert context["selected_location"]["name"] == "Rajkot"
     assert "may resolve an explicitly requested different city" in context["task"]
     assert "If selected_location does not match" in context["task"]
+
+
+@pytest.mark.asyncio
+async def test_chat_with_unavailable_telemetry_returns_explicit_server_provenance() -> None:
+    client = FakeClient({
+        "answer": "Current city-specific readings are unavailable. I can still explain general air-quality concepts.",
+        "key_takeaways": ["No live AQI or pollutant values were supplied."],
+        "grounded_metrics_used": [],
+        "disclaimer": "",
+    })
+    service = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=client)
+    request = AdvisorChatRequest(
+        latitude=22.3, longitude=70.8, location_name="Rajkot",
+        question="What is the current AQI?",
+    )
+
+    response = await service.chat(request, _unavailable_report())
+
+    assert response.telemetry_provenance is not None
+    assert response.telemetry_provenance.current.is_available is False
+    assert response.telemetry_provenance.current.fetched_at is None
+    context = json.loads(client.models.calls[0]["contents"])
+    assert context["current_measurements"]["us_aqi"] is None
+    assert all(value is None for value in context["current_measurements"]["pollutants_ug_m3"].values())
+
+
+@pytest.mark.asyncio
+async def test_indoor_and_explainer_report_unavailable_sources_without_filling_values() -> None:
+    no_telemetry = _unavailable_report()
+    indoor_client = FakeClient({
+        **_indoor_payload("Current outdoor readings are unavailable, so ventilation timing is uncertain."),
+        "ventilation_decision": "data_unavailable",
+    })
+    indoor = await GeminiAdvisorService(
+        Settings(GEMINI_API_KEY="test-key"), client=indoor_client
+    ).indoor_guide(no_telemetry, HouseholdProfile())
+    assert indoor.telemetry_provenance is not None
+    assert indoor.telemetry_provenance.current.is_available is False
+
+    explanation_client = FakeClient({
+        "overall_summary": "Current outdoor pollutant readings are unavailable.",
+        "winter_smog_mechanics": "Weather and emissions can affect dispersion.",
+        "pollutant_breakdowns": [
+            {"pollutant": label, "observed_value": "ignored", "likely_winter_sources": "Sources vary.", "family_impact_summary": "General educational context."}
+            for label in ("PM2.5", "PM10", "NO2", "Ozone", "CO", "SO2")
+        ],
+        "sensitive_group_guidance": [], "grounded_metrics_used": [], "disclaimer": "",
+    })
+    explanation = await GeminiAdvisorService(
+        Settings(GEMINI_API_KEY="test-key"), client=explanation_client
+    ).explain_pollution(no_telemetry, HouseholdProfile())
+    assert explanation.telemetry_provenance is not None
+    assert all(item.observed_value == "Unavailable" for item in explanation.pollutant_breakdowns)
+
+
+@pytest.mark.asyncio
+async def test_planner_refuses_to_invent_a_schedule_when_forecast_is_unavailable() -> None:
+    client = FakeClient(_routine_payload())
+    service = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=client)
+
+    with pytest.raises(AirAwareError) as error:
+        await service.daily_routine(_unavailable_report(), HouseholdProfile())
+
+    assert error.value.code == "planner_forecast_unavailable"
+    assert not client.models.calls
+
+
+@pytest.mark.asyncio
+async def test_planner_refuses_to_use_stale_forecast_for_actionable_schedule() -> None:
+    client = FakeClient(_routine_payload())
+    service = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=client)
+    report = _stale_report()
+
+    with pytest.raises(AirAwareError) as error:
+        await service.daily_routine(report, HouseholdProfile())
+
+    assert error.value.code == "planner_forecast_unavailable"
+    assert error.value.details["stale"] is True
+    assert not client.models.calls
+
+
+@pytest.mark.parametrize("feature", ["indoor", "explain", "chat"])
+@pytest.mark.asyncio
+async def test_all_gemini_features_return_server_owned_stale_source_status(feature: str) -> None:
+    if feature == "routine":
+        client = FakeClient(_routine_payload())
+    elif feature == "indoor":
+        client = FakeClient(_indoor_payload("The supplied forecast is stale; treat it only as a relative comparison."))
+    elif feature == "explain":
+        client = FakeClient({
+            "overall_summary": "These are stale modeled readings.",
+            "winter_smog_mechanics": "Weather affects dispersion.",
+            "pollutant_breakdowns": [
+                {"pollutant": label, "observed_value": "ignored", "likely_winter_sources": "Sources vary.", "family_impact_summary": "General context."}
+                for label in ("PM2.5", "PM10", "NO2", "Ozone", "CO", "SO2")
+            ],
+            "sensitive_group_guidance": [], "grounded_metrics_used": [], "disclaimer": "",
+        })
+    else:
+        client = FakeClient({
+            "answer": "The last supplied AQI was 83, but that telemetry is stale.",
+            "key_takeaways": [], "grounded_metrics_used": [], "disclaimer": "",
+        })
+    service = GeminiAdvisorService(
+        Settings(GEMINI_API_KEY="test-key"),
+        client=client,
+        clock=lambda: datetime(2026, 11, 27, 8, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))),
+    )
+    report = _stale_report()
+
+    if feature == "routine":
+        response = await service.daily_routine(report, HouseholdProfile())
+    elif feature == "indoor":
+        response = await service.indoor_guide(report, HouseholdProfile())
+    elif feature == "explain":
+        response = await service.explain_pollution(report, HouseholdProfile())
+    else:
+        response = await service.chat(
+            AdvisorChatRequest(
+                latitude=22.3, longitude=70.8, location_name="Rajkot",
+                question="What is the current AQI?",
+            ),
+            report,
+        )
+
+    assert response.telemetry_provenance is not None
+    assert response.telemetry_provenance.current.is_stale is True
+    assert response.telemetry_provenance.current.fetched_at == report.current_provenance.fetched_at
 
 
 def test_planner_context_keeps_only_remaining_local_dayparts_and_uses_tomorrow_late() -> None:

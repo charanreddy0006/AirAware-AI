@@ -45,7 +45,9 @@ export function WeatherStagnationPanel({
       {provenance && (
         <p className="text-[11px] text-[#777A70]" aria-label="Weather data provenance">
           {provenance.is_available === false
-            ? "Weather data unavailable"
+            ? provenance.is_expired
+              ? `Cached weather expired · Last updated ${provenance.fetched_at ? new Date(provenance.fetched_at).toLocaleString() : "Unavailable"}`
+              : "Weather data unavailable"
             : `${provenance.is_stale ? "Stale cached weather" : refreshFailed ? "Last successful weather · Refresh failed" : provenance.is_cached ? "Cached weather" : "Live weather"}${provenance.fetched_at ? ` · Last updated ${new Date(provenance.fetched_at).toLocaleString()}` : ""}`}
         </p>
       )}

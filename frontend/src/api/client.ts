@@ -11,6 +11,7 @@ import type {
   IndoorResponse,
   RoutineResponse,
 } from "../types/advisor";
+import { validateTelemetryResponse } from "../utils/telemetrySnapshot";
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/+$/, "");
 
@@ -115,9 +116,9 @@ export async function fetchAirQuality(
   retryAfterSeconds: number | null;
 }> {
   const params = new URLSearchParams({
-    lat: location.latitude.toString(),
-    lon: location.longitude.toString(),
-    timezone: location.timezone || "auto",
+    lat: location.latitude.toFixed(4),
+    lon: location.longitude.toFixed(4),
+    timezone: location.timezone.trim() || "auto",
     name: location.name || "Selected Location",
   });
   const response = await fetch(`${API_BASE}/api/air-quality?${params.toString()}`, {
@@ -126,7 +127,15 @@ export async function fetchAirQuality(
   if (!response.ok) {
     throw await parseErrorResponse(response);
   }
-  const report = (await response.json()) as AirQualityReport;
+  const body: unknown = await response.json();
+  const report = validateTelemetryResponse(body, location);
+  if (!report) {
+    throw new ApiClientError(
+      "Air-quality service returned an invalid telemetry report.",
+      response.status,
+      "invalid_response",
+    );
+  }
   const retryAfterHeader = response.headers?.get?.("Retry-After");
   const parsedRetryAfter = retryAfterHeader ? Number(retryAfterHeader) : Number.NaN;
   return {

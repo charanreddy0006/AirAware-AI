@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request
 
 from app.core.config import get_settings
-from app.core.exceptions import AirAwareError
+from app.core.exceptions import AirAwareError, UpstreamUnavailableError
 from app.core.rate_limit import limiter
 from app.schemas.ai import (
     AdvisorChatRequest,
@@ -16,7 +16,14 @@ from app.schemas.ai import (
     IndoorGuideResponse,
     PollutionExplanationResponse,
 )
-from app.schemas.air_quality import AirQualityReport
+from app.schemas.air_quality import (
+    AirQualityReport,
+    AtmosphericStagnationRisk,
+    LocationResult,
+    PollutantReadings,
+    WeatherSnapshot,
+)
+from app.schemas.common import DataProvenance
 from app.services.advisor_service import GeminiAdvisorService
 from app.services.air_quality_service import AirQualityService
 
@@ -66,6 +73,73 @@ async def _telemetry(body: AdvisorLocationRequest, service: AirQualityService):
     )
 
 
+def _unavailable_report(
+    *, latitude: float, longitude: float, timezone: str, location_name: str,
+    error: UpstreamUnavailableError,
+) -> AirQualityReport:
+    """Represent missing provider data explicitly so limited AI guidance can still work."""
+    rate_limited = error.details.get("rate_limited") is True
+    return AirQualityReport(
+        location=LocationResult(
+            name=location_name,
+            latitude=latitude,
+            longitude=longitude,
+            timezone=timezone,
+        ),
+        current_us_aqi=None,
+        current_european_aqi=None,
+        category="Unavailable",
+        severity="unavailable",
+        dominant_pollutant=None,
+        pollutants=PollutantReadings(),
+        weather=WeatherSnapshot(),
+        stagnation_risk=AtmosphericStagnationRisk(
+            risk_level="unavailable",
+            summary="Weather telemetry is unavailable.",
+            factors=[],
+        ),
+        hourly_forecast=[],
+        clean_air_windows=[],
+        current_provenance=DataProvenance(
+            provider="Open-Meteo Air Quality",
+            data_kind="modeled_estimate",
+            fetched_at=None,
+            is_available=False,
+            rate_limited=rate_limited,
+            station_note="No successful air-quality retrieval is available for this request.",
+        ),
+        forecast_provenance=DataProvenance(
+            provider="Open-Meteo Air Quality",
+            data_kind="forecast",
+            fetched_at=None,
+            is_available=False,
+            rate_limited=rate_limited,
+            station_note="No successful air-quality forecast retrieval is available for this request.",
+        ),
+        weather_provenance=DataProvenance(
+            provider="Open-Meteo Weather",
+            data_kind="modeled_estimate",
+            fetched_at=None,
+            is_available=False,
+            rate_limited=rate_limited,
+            station_note="No successful weather retrieval is available for this request.",
+        ),
+    )
+
+
+async def _advisor_telemetry(body: AdvisorLocationRequest, service: AirQualityService) -> AirQualityReport:
+    try:
+        return await _telemetry(body, service)
+    except UpstreamUnavailableError as error:
+        return _unavailable_report(
+            latitude=body.latitude,
+            longitude=body.longitude,
+            timezone=body.timezone,
+            location_name=body.location_name,
+            error=error,
+        )
+
+
 @router.post("/routine", response_model=DailyRoutineResponse)
 @limiter.limit(_configured_ai_limit)
 async def daily_routine(
@@ -75,7 +149,7 @@ async def daily_routine(
     telemetry: Annotated[AirQualityService, Depends(get_air_quality_service)],
 ) -> DailyRoutineResponse:
     advisor.ensure_configured()
-    return await advisor.daily_routine(await _telemetry(body, telemetry), body.profile)
+    return await advisor.daily_routine(await _advisor_telemetry(body, telemetry), body.profile)
 
 
 @router.post("/indoor", response_model=IndoorGuideResponse)
@@ -87,7 +161,7 @@ async def indoor_guide(
     telemetry: Annotated[AirQualityService, Depends(get_air_quality_service)],
 ) -> IndoorGuideResponse:
     advisor.ensure_configured()
-    return await advisor.indoor_guide(await _telemetry(body, telemetry), body.profile)
+    return await advisor.indoor_guide(await _advisor_telemetry(body, telemetry), body.profile)
 
 
 @router.post("/explain", response_model=PollutionExplanationResponse)
@@ -99,7 +173,7 @@ async def explain_pollution(
     telemetry: Annotated[AirQualityService, Depends(get_air_quality_service)],
 ) -> PollutionExplanationResponse:
     advisor.ensure_configured()
-    return await advisor.explain_pollution(await _telemetry(body, telemetry), body.profile)
+    return await advisor.explain_pollution(await _advisor_telemetry(body, telemetry), body.profile)
 
 
 async def _resolve_chat_report(
@@ -118,12 +192,21 @@ async def _resolve_chat_report(
             details={"provider": "open_meteo_geocoding"},
         )
     match = exact_matches[0]
-    return await telemetry.get_air_quality_report(
-        latitude=match.latitude,
-        longitude=match.longitude,
-        timezone=match.timezone,
-        location_name=match.name,
-    )
+    try:
+        return await telemetry.get_air_quality_report(
+            latitude=match.latitude,
+            longitude=match.longitude,
+            timezone=match.timezone,
+            location_name=match.name,
+        )
+    except UpstreamUnavailableError as error:
+        return _unavailable_report(
+            latitude=match.latitude,
+            longitude=match.longitude,
+            timezone=match.timezone,
+            location_name=match.name,
+            error=error,
+        )
 
 
 @router.post("/chat", response_model=AdvisorChatResponse)
@@ -135,7 +218,7 @@ async def chat(
     telemetry: Annotated[AirQualityService, Depends(get_air_quality_service)],
 ) -> AdvisorChatResponse:
     advisor.ensure_configured()
-    selected_report = await _telemetry(body, telemetry)
+    selected_report = await _advisor_telemetry(body, telemetry)
     report = await _resolve_chat_report(body.question, selected_report, telemetry)
     response = await advisor.chat(body, report)
     if report.location.name.casefold() != selected_report.location.name.casefold():

@@ -21,6 +21,7 @@ export function App() {
     rateLimited,
     retryAllowed,
     lastUpdated,
+    snapshotExpired,
     selectLocation,
     refresh,
   } =
@@ -51,6 +52,7 @@ export function App() {
             rateLimited={rateLimited}
             retryAllowed={retryAllowed}
             lastUpdated={lastUpdated}
+            hasExpiredData={snapshotExpired}
           />
         )}
 

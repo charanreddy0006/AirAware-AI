@@ -59,7 +59,7 @@ export function ForecastSection({
             </span>
           </div>
           <p className="text-xs text-[#777A70] mt-1">{provenance.station_note}</p>
-          <p className="text-[11px] text-[#777A70] mt-1">Times shown in {timezone} local time · {provenance.fetched_at ? `Last retrieved ${new Date(provenance.fetched_at).toLocaleString()}` : "Last retrieval unavailable"} · {provenance.is_available === false ? "Forecast AQ data unavailable" : provenance.is_stale ? "Stale cached forecast" : provenance.is_cached ? "Cached" : "Live"}</p>
+          <p className="text-[11px] text-[#777A70] mt-1">Times shown in {timezone} local time · {provenance.fetched_at ? `Last retrieved ${new Date(provenance.fetched_at).toLocaleString()}` : "Last retrieval unavailable"} · {provenance.is_expired ? "Expired forecast · values unavailable" : provenance.is_available === false ? "Forecast AQ data unavailable" : provenance.is_stale ? "Stale cached forecast" : provenance.is_cached ? "Cached" : "Live"}</p>
         </div>
 
         <div className="inline-flex rounded border border-[#E2E1D9] bg-white p-0.5 self-start shrink-0">
@@ -89,9 +89,11 @@ export function ForecastSection({
       </div>
 
       <div className="space-y-6 border-y border-[#E8E6DF] bg-transparent py-5 sm:py-7">
-        {chartData.length === 0 ? (
+        {chartData.length === 0 || provenance.is_available === false ? (
           <div className="py-12 text-center text-sm text-[#777A70]">
-            Hourly forecast data is currently unavailable.
+            {provenance.is_expired
+              ? "This saved forecast has expired. Forecast values and activity windows are unavailable until refreshed."
+              : "Hourly forecast data is currently unavailable."}
           </div>
         ) : (
           <div className="h-72 w-full">

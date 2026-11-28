@@ -17,7 +17,20 @@ const report = {
 } as unknown as AirQualityReport;
 
 function responseFor(url: string) {
-  const base = { grounded_metrics_used: ["Current US AQI: 83 (Moderate)"], disclaimer: "Educational guidance.", model_used: "gemini-test", is_cached: false };
+  const source = {
+    provider: "Open-Meteo Air Quality", data_kind: "modeled_estimate", observed_at: "2026-11-27T08:00",
+    fetched_at: "2026-11-27T03:00:00Z", is_available: true, is_cached: true, is_stale: true,
+    station_note: "Stale modeled outdoor telemetry.",
+  };
+  const base = {
+    grounded_metrics_used: ["Current US AQI: 83 (Moderate)"], disclaimer: "Educational guidance.",
+    model_used: "gemini-test", is_cached: false,
+    telemetry_provenance: {
+      current: source,
+      forecast: { ...source, data_kind: "forecast" },
+      weather: { ...source, provider: "Open-Meteo Weather", is_available: false, fetched_at: null },
+    },
+  };
   if (url.endsWith("/routine")) return {
     ...base, headline: "A considered family day", schedule_date: "2026-11-27", schedule_day: "today", best_outdoor_window_summary: "Compare forecast periods.",
     schedule: ["Morning", "Afternoon", "Evening"].map((daypart) => ({ daypart, time_window: "08:00-09:00", activity: `${daypart} activities`, emission_saving_tip: "Walk the shorter route.", exposure_precaution: "Use the forecast as a guide.", priority: "medium" })),
@@ -51,6 +64,8 @@ describe("AdvisorStudio", () => {
     fireEvent.click(screen.getByRole("button", { name: /Indoor air advisor/i }));
     fireEvent.click(screen.getByRole("button", { name: /Review home guidance/i }));
     expect(await screen.findByText("Use outdoor conditions to time ventilation.")).toBeInTheDocument();
+    expect(screen.getByText(/AQ: stale cached/)).toBeInTheDocument();
+    expect(screen.getByText(/weather: unavailable/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Pollution explainer/i }));
     fireEvent.click(screen.getByRole("button", { name: /Explain today's mix/i }));

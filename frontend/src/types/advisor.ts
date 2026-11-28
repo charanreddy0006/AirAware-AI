@@ -1,4 +1,10 @@
-import type { HouseholdProfile, LocationResult } from "./airQuality";
+import type { DataProvenance, HouseholdProfile, LocationResult } from "./airQuality";
+
+export interface AdvisorTelemetryProvenance {
+  current: DataProvenance;
+  forecast: DataProvenance;
+  weather: DataProvenance | null;
+}
 
 export interface AdvisorRequest {
   latitude: number;
@@ -13,6 +19,7 @@ export interface AdvisorResponseBase {
   disclaimer: string;
   model_used: string;
   is_cached: boolean;
+  telemetry_provenance?: AdvisorTelemetryProvenance | null;
 }
 
 export interface RoutineResponse extends AdvisorResponseBase {

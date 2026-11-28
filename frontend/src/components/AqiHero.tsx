@@ -44,7 +44,7 @@ export function AqiHero({ report, profile, stale, refreshing }: AqiHeroProps) {
           </p>
           <p className="tabular-nums">
             Observed {report.current_provenance.observed_at ?? "Unavailable"} · {staleAqi
-              ? "Stale"
+              ? report.current_provenance.is_expired ? "Expired · unavailable" : "Stale"
               : refreshing
                 ? "Refreshing"
               : report.current_provenance.is_cached
@@ -118,7 +118,9 @@ export function AqiHero({ report, profile, stale, refreshing }: AqiHeroProps) {
           </p>
           <p className="text-[11px] text-[#777A70]">
             {report.current_provenance.is_available === false
-              ? "No successful air-quality retrieval is available."
+              ? report.current_provenance.is_expired
+                ? "Cached air-quality data expired · readings unavailable"
+                : "No successful air-quality retrieval is available."
               : <>Last successful retrieval: {fetchedAt ? new Date(fetchedAt).toLocaleString() : "Unavailable"}
                 {staleAqi ? " · Refresh failed; this report is stale" : refreshing ? " · Refresh in progress" : report.current_provenance.is_cached ? " · Cached air-quality data" : " · Retrieved live"}</>}
           </p>
