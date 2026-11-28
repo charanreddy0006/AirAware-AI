@@ -35,7 +35,7 @@ async function parseErrorResponse(response: Response): Promise<ApiClientError> {
     if (body?.error?.message) {
       const code = body.error.code ?? "api_error";
       const message = code === "ai_ungrounded_measurement"
-        ? "The reply included a measurement or time not present in the supplied telemetry. Try again or ask about the selected location."
+        ? "The AI response included a measurement or time that could not be verified against the available telemetry. Please retry."
         : body.error.message;
       return new ApiClientError(
         message,

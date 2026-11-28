@@ -82,20 +82,32 @@ def _routine_payload() -> dict:
     }
 
 
+def _indoor_payload(summary: str) -> dict:
+    return {
+        "ventilation_decision": "relative_lower_pollution_window",
+        "ventilation_summary": summary,
+        "actions": [],
+        "avoid_indoors": ["Use the kitchen exhaust while cooking."],
+        "grounded_metrics_used": [],
+        "disclaimer": "Educational guidance.",
+    }
+
+
 class FakeAsyncModels:
-    def __init__(self, content: dict | Exception):
+    def __init__(self, content: dict | Exception | list[dict | Exception]):
         self.content = content
         self.calls: list[dict] = []
 
     async def generate_content(self, **kwargs):
         self.calls.append(kwargs)
-        if isinstance(self.content, Exception):
-            raise self.content
-        return SimpleNamespace(text=json.dumps(self.content))
+        content = self.content.pop(0) if isinstance(self.content, list) else self.content
+        if isinstance(content, Exception):
+            raise content
+        return SimpleNamespace(text=json.dumps(content))
 
 
 class FakeClient:
-    def __init__(self, content: dict | Exception):
+    def __init__(self, content: dict | Exception | list[dict | Exception]):
         self.models = FakeAsyncModels(content)
         self.aio = SimpleNamespace(models=self.models)
 
@@ -297,14 +309,9 @@ async def test_pollution_explainer_normalizes_pollutant_aliases_and_uses_real_va
 
 @pytest.mark.asyncio
 async def test_indoor_advisor_uses_outdoor_context_and_never_labels_ventilation_safe() -> None:
-    payload = {
-        "ventilation_decision": "relative_lower_pollution_window",
-        "ventilation_summary": "The forecast includes a relative outdoor improvement; this is not a safe-period guarantee.",
-        "actions": [],
-        "avoid_indoors": ["Use the kitchen exhaust while cooking."],
-        "grounded_metrics_used": [],
-        "disclaimer": "Educational guidance.",
-    }
+    payload = _indoor_payload(
+        "The forecast includes a relative outdoor improvement; this is not a safe-period guarantee."
+    )
     client = FakeClient(payload)
     service = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=client)
 
@@ -314,4 +321,66 @@ async def test_indoor_advisor_uses_outdoor_context_and_never_labels_ventilation_
     assert client.models.calls[0]["config"].response_schema is IndoorGuideResponse
     context = json.loads(client.models.calls[0]["contents"])
     assert "no indoor sensors" in context["indoor_measurements"]
+    assert context["telemetry"]["location"]["name"] == "Rajkot"
+    assert context["telemetry"]["current_provenance"]["data_kind"] == "modeled_estimate"
+    assert context["household_profile"] == HouseholdProfile().model_dump(mode="json")
+    assert "outdoor data only" in context["task"]
+    assert "Do not invent pollutant readings" in context["task"]
     assert "Never describe a forecast period or ventilation choice as safe" in client.models.calls[0]["config"].system_instruction
+
+
+@pytest.mark.asyncio
+async def test_indoor_advisor_retries_ungrounded_values_then_returns_valid_guidance() -> None:
+    """A hallucinated indoor reading/time is corrected once without weakening validation."""
+    invalid = _indoor_payload(
+        "Indoor PM2.5 is 12 ug/m3 and humidity is forty five percent; open windows at 08:30."
+    )
+    valid = _indoor_payload(
+        "Outdoor conditions are modeled estimates. The forecast shows a relative improvement, "
+        "not a guaranteed safe period. Indoor conditions are unknown; use the kitchen exhaust "
+        "and reduce dust at its source."
+    )
+    client = FakeClient([invalid, valid])
+    service = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=client)
+
+    response = await service.indoor_guide(_report(), HouseholdProfile(sensitivities=["children"]))
+
+    assert response.ventilation_summary == valid["ventilation_summary"]
+    assert response.grounded_metrics_used == GeminiAdvisorService._grounded_metrics(_report())
+    assert len(client.models.calls) == 2
+    first_context = json.loads(client.models.calls[0]["contents"])
+    assert first_context["household_profile"]["sensitivities"] == ["children"]
+    assert first_context["telemetry"]["current_us_aqi"] == 83
+    retry_task = json.loads(client.models.calls[1]["contents"])["task"]
+    assert "previous draft contained an unsupported number or time" in retry_task
+    assert "Keep indoor conditions explicitly unknown" in retry_task
+
+
+def test_indoor_text_guard_rejects_number_words_as_unverified_measurements() -> None:
+    response = IndoorGuideResponse(
+        ventilation_decision="data_unavailable",
+        ventilation_summary="Indoor humidity may be forty-five percent.",
+        actions=[],
+        avoid_indoors=[],
+        grounded_metrics_used=[],
+        disclaimer="Educational guidance.",
+    )
+
+    with pytest.raises(AirAwareError) as error:
+        GeminiAdvisorService._validate_indoor_response_text(response)
+
+    assert error.value.code == "ai_ungrounded_measurement"
+
+
+@pytest.mark.asyncio
+async def test_indoor_advisor_still_rejects_invalid_response_after_single_retry() -> None:
+    """Persistent unsupported indoor readings remain blocked by grounding validation."""
+    invalid = _indoor_payload("Indoor PM2.5 is 12 ug/m3 and humidity is 45%.")
+    client = FakeClient([invalid, invalid])
+    service = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=client)
+
+    with pytest.raises(AirAwareError) as error:
+        await service.indoor_guide(_report(), HouseholdProfile())
+
+    assert error.value.code == "ai_ungrounded_measurement"
+    assert len(client.models.calls) == 2

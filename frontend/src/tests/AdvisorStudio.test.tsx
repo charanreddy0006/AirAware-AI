@@ -76,7 +76,7 @@ describe("AdvisorStudio", () => {
     fireEvent.click(screen.getByRole("button", { name: /Air quality assistant/i }));
     fireEvent.change(screen.getByLabelText("Your air quality question"), { target: { value: "Can you tell me the air quality of Rajkot?" } });
     fireEvent.click(screen.getByRole("button", { name: "Ask" }));
-    expect(await screen.findByText(/not present in the supplied telemetry/i)).toBeInTheDocument();
+    expect(await screen.findByText(/could not be verified against the available telemetry/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 

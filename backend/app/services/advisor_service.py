@@ -57,6 +57,20 @@ _POLLUTANT_VALUE_RE = re.compile(
     r"\b(PM\s*2\.5|PM\s*10|NO2|NO₂|O3|O₃|CO|SO2|SO₂)\s*(?:(?:is|at|:)\s*)?(\d+(?:\.\d+)?)\b",
     re.IGNORECASE,
 )
+_NUMBER_WORD = (
+    r"zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|"
+    r"thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|half|quarter"
+)
+_INDOOR_WORD_VALUE_RE = re.compile(
+    rf"\b(?:{_NUMBER_WORD})(?:[ -]+(?:one|two|three|four|five|six|seven|eight|nine))?\s*"
+    r"(?:percent|per cent|ppm|ppb|aqi|minutes?|mins?|hours?|hrs?|seconds?|secs?|days?|weeks?|"
+    r"months?|years?|degrees?|°[cf]?|(?:µg|μg|ug)\s*/\s*m(?:3|³))\b"
+    rf"|\b(?:AQI|PM\s*2\.5|PM\s*10|NO2|NO₂|O3|O₃|CO|SO2|SO₂)\s*"
+    rf"(?:(?:is|at|of|around)\s*)?(?:{_NUMBER_WORD})\b"
+    rf"|\b(?:{_NUMBER_WORD})\s+(?:o['’]?clock|am|pm)\b",
+    re.IGNORECASE,
+)
 
 
 class GeminiAdvisorService:
@@ -153,7 +167,7 @@ class GeminiAdvisorService:
             IndoorGuideResponse,
             report,
             profile,
-            "Advise whether to keep windows closed/filter or briefly cross-ventilate based on actual outdoor telemetry and forecast. Use relative_lower_pollution_window only when a lower forecast period is supported; use data_unavailable if the forecast is insufficient. Never say a period or choice is safe. Cover ventilation, HEPA use, cooking smoke, dust, and practical low-cost actions. Clearly state that no indoor measurements are available.",
+            "Use the supplied household profile and outdoor modeled telemetry to give practical ventilation, filtration, cooking-smoke, and dust-control guidance. The report's AQI, pollutants, weather, and forecast are outdoor data only; never present them as indoor conditions. The application has no indoor sensors, so do not claim indoor AQI, PM2.5, temperature, humidity, or other indoor readings. Choose relative_lower_pollution_window only if the supplied forecast supports a relative outdoor improvement; otherwise use data_unavailable. Describe any improvement as relative, never as safe. Do not invent pollutant readings, numerical values, thresholds, durations, dates, clock times, or specific forecast windows in response text. Refer to forecast changes qualitatively only. When evidence is insufficient, say so and give general low-cost advice without asserting a measured result. Return an empty grounded_metrics_used list; the server supplies verified outdoor provenance.",
         )
 
     async def explain_pollution(
@@ -277,11 +291,59 @@ class GeminiAdvisorService:
         response.is_cached = False
         response.grounded_metrics_used = self._grounded_metrics(report)
         response.disclaimer = _DISCLAIMER
-        self._validate_grounded_measurements(response, report)
+        try:
+            self._validate_grounded_measurements(response, report)
+            if kind == "indoor":
+                self._validate_indoor_response_text(response)
+        except AirAwareError as exc:
+            if kind != "indoor" or exc.code != "ai_ungrounded_measurement":
+                raise
+            retry_context = context.copy()
+            retry_context["task"] = (
+                f"{task} Your previous draft contained an unsupported number or time. "
+                "Regenerate the complete response using qualitative wording only. Do not use "
+                "digits, number words paired with units, clock times, dates, durations, or "
+                "numeric pollutant/AQI claims in any authored text. Keep indoor conditions "
+                "explicitly unknown. The server will attach the verified outdoor telemetry."
+            )
+            response = await self._call_model(response_type, retry_context)
+            response.model_used = self._settings.GEMINI_MODEL
+            response.is_cached = False
+            response.grounded_metrics_used = self._grounded_metrics(report)
+            response.disclaimer = _DISCLAIMER
+            self._validate_grounded_measurements(response, report)
+            self._validate_indoor_response_text(response)
         if isinstance(response, DailyRoutineResponse):
             self._validate_routine(response, context["planner"])
         self._cache.set(cache_key, response)
         return response
+
+    @staticmethod
+    def _validate_indoor_response_text(response: BaseModel) -> None:
+        """Keep indoor-advisor prose qualitative; only server-owned provenance may contain values."""
+        metadata_fields = {"grounded_metrics_used", "disclaimer", "model_used", "is_cached"}
+
+        def strings(value: Any):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for item in value.values():
+                    yield from strings(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from strings(item)
+
+        for field, value in response.model_dump().items():
+            if field in metadata_fields:
+                continue
+            for text in strings(value):
+                if re.search(r"\d", text) or _INDOOR_WORD_VALUE_RE.search(text):
+                    raise AirAwareError(
+                        "Indoor guidance must not include unverified numeric readings or times.",
+                        code="ai_ungrounded_measurement",
+                        status_code=502,
+                        details={"provider": "gemini", "reason": "indoor_numeric_or_time_claim"},
+                    )
 
     async def _call_model(
         self, response_type: type[ResponseModel], context: dict[str, Any]
