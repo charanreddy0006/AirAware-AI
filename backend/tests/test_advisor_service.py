@@ -8,7 +8,14 @@ import pytest
 
 from app.core.config import Settings
 from app.core.exceptions import AIConfigurationError, AIRateLimitError, AirAwareError
-from app.schemas.ai import AdvisorChatRequest, DailyRoutineResponse
+from app.schemas.ai import (
+    AdvisorChatRequest,
+    AdvisorChatResponse,
+    DailyRoutineDraftResponse,
+    DailyRoutineResponse,
+    IndoorGuideResponse,
+    PollutionExplanationResponse,
+)
 from app.schemas.air_quality import (
     AirQualityReport,
     AtmosphericStagnationRisk,
@@ -114,6 +121,7 @@ async def test_configured_key_uses_async_structured_model_and_caches_result() ->
     call = client.models.calls[0]
     assert call["model"] == "gemini-test"
     assert call["config"].response_mime_type == "application/json"
+    assert call["config"].response_schema is DailyRoutineDraftResponse
     assert "24.7" in call["contents"]
     assert "children" in call["contents"]
     assert "ozone" in call["contents"]
@@ -182,6 +190,7 @@ async def test_normal_city_question_uses_selected_location_and_exact_measurement
     response = await service.chat(request, _report())
 
     assert "Rajkot" in response.answer
+    assert client.models.calls[0]["config"].response_schema is AdvisorChatResponse
     context = json.loads(client.models.calls[0]["contents"])
     assert context["selected_location"]["name"] == "Rajkot"
     assert context["current_measurements"]["us_aqi"] == 83
@@ -276,11 +285,13 @@ async def test_pollution_explainer_normalizes_pollutant_aliases_and_uses_real_va
         ],
         "sensitive_group_guidance": [], "grounded_metrics_used": [], "disclaimer": "Educational information only.",
     }
-    service = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=FakeClient(payload))
+    client = FakeClient(payload)
+    service = GeminiAdvisorService(Settings(GEMINI_API_KEY="test-key"), client=client)
 
     result = await service.explain_pollution(_report(), HouseholdProfile())
 
     assert {item.pollutant for item in result.pollutant_breakdowns} == {"PM2.5", "PM10", "NO2", "Ozone", "CO", "SO2"}
+    assert client.models.calls[0]["config"].response_schema is PollutionExplanationResponse
     assert {item.pollutant: item.observed_value for item in result.pollutant_breakdowns}["PM2.5"] == "24.7 µg/m³"
 
 
@@ -300,6 +311,7 @@ async def test_indoor_advisor_uses_outdoor_context_and_never_labels_ventilation_
     response = await service.indoor_guide(_report(), HouseholdProfile())
 
     assert response.ventilation_decision == "relative_lower_pollution_window"
+    assert client.models.calls[0]["config"].response_schema is IndoorGuideResponse
     context = json.loads(client.models.calls[0]["contents"])
     assert "no indoor sensors" in context["indoor_measurements"]
     assert "Never describe a forecast period or ventilation choice as safe" in client.models.calls[0]["config"].system_instruction

@@ -54,7 +54,7 @@ class Settings(BaseSettings):
 
     # Google AI Studio free-tier key (never expose to frontend)
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
 
     # Open-Meteo endpoints (free, no API key required)
     OPEN_METEO_AIR_QUALITY_URL: str = "https://air-quality-api.open-meteo.com/v1/air-quality"

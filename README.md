@@ -57,7 +57,7 @@ Open the Vite URL printed by the command (normally `http://localhost:5173`). Vit
 | Variable | Purpose | Example |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | Server-side Google AI Studio credential; blank disables AI routes | *(secret; do not commit)* |
-| `GEMINI_MODEL` | Gemini model identifier | `gemini-2.5-flash` |
+| `GEMINI_MODEL` | Gemini model identifier | `gemini-3.5-flash-lite` |
 | `HTTP_TIMEOUT_SECONDS` | Upstream request timeout, including Gemini transport | `10.0` |
 | `AI_CACHE_TTL_SECONDS` | In-memory advisor response TTL | `1800` |
 | `AI_RATE_LIMIT` | Per-IP advisor API rate limit | `15/minute` |
@@ -108,7 +108,7 @@ The repository includes a Render Blueprint in `render.yaml` for a Python web ser
 ### Deploy with the Blueprint
 
 1. Push this repository to a Git provider connected to Render. In Render, choose **New + → Blueprint**, select the repository, and use its root `render.yaml`.
-2. During the initial Blueprint setup, provide `GEMINI_API_KEY` when Render prompts for the `sync: false` secret. Add the key only to the `airaware-ai-api` service. Never set it on the static site or in a `VITE_*` variable. `GEMINI_MODEL` defaults to `gemini-2.5-flash`; change it on the API service only if your Google AI Studio account uses another supported model.
+2. During the initial Blueprint setup, provide `GEMINI_API_KEY` when Render prompts for the `sync: false` secret. Add the key only to the `airaware-ai-api` service. Never set it on the static site or in a `VITE_*` variable. `GEMINI_MODEL` defaults to `gemini-3.5-flash-lite`; change it on the API service only if your Google AI Studio account uses another supported model.
 3. Let Render create both services. Confirm the actual public origins shown in their dashboards. The Blueprint expects `https://airaware-ai-api.onrender.com` and `https://airaware-ai-web.onrender.com`. If Render assigns a different hostname, set the API service's `CORS_ORIGINS` to the exact static-site origin and the static site's `VITE_API_BASE_URL` to the exact API origin, with no trailing slash. Redeploy the API and rebuild/redeploy the static site after changing these values.
 4. Confirm the API service has health check path `/api/health`. The endpoint checks application availability and exposes only a boolean Gemini-configured status; it does not prove Open-Meteo or Gemini upstream availability.
 
@@ -121,7 +121,7 @@ Set these in the **backend web service** on Render:
 | Variable | Value |
 | --- | --- |
 | `GEMINI_API_KEY` | Secret from Google AI Studio; add through Render's secret/environment UI only |
-| `GEMINI_MODEL` | `gemini-2.5-flash` |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` |
 | `APP_ENV` | `production` |
 | `DEBUG` | `false` |
 | `CORS_ORIGINS` | Exact frontend origin, e.g. `https://airaware-ai-web.onrender.com` |

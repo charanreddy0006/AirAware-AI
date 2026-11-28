@@ -32,6 +32,15 @@ def test_explicit_production_environment_values_are_loaded(monkeypatch) -> None:
     assert settings.DEBUG is False
 
 
+def test_gemini_model_defaults_to_supported_flash_lite_and_is_configurable(monkeypatch) -> None:
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+
+    assert Settings(_env_file=None).GEMINI_MODEL == "gemini-3.5-flash-lite"
+
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-account-selected-model")
+    assert Settings(_env_file=None).GEMINI_MODEL == "gemini-account-selected-model"
+
+
 @pytest.mark.parametrize(
     "cors_value",
     [
