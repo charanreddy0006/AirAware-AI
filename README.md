@@ -123,6 +123,10 @@ flowchart LR
 
 The browser selects a location and calls the API. FastAPI asks Open-Meteo for data, normalizes the returned values, and calculates deterministic summaries. Validated advisor requests combine a selected-location report with browser-saved household preferences. Gemini returns structured content, which the backend validates before returning it to the frontend. For successful advisor responses, the backend supplies the model name, cache flag, verified metrics metadata, and educational disclaimer.
 
+## Architecture and GenAI Engineering Evidence
+
+Explore the verified [system architecture diagram](docs/architecture/airaware-system-architecture.png), [architecture notes](docs/architecture/ARCHITECTURE.md), [prompt engineering evidence](docs/architecture/PROMPT_ENGINEERING.md), and [evidence index](docs/architecture/EVIDENCE_INDEX.md).
+
 ## AI integration and generative AI usage
 
 AirAware uses **Google Gemini** for natural-language guidance that benefits from synthesizing a location report with household preferences. The official Google Gen AI Python SDK is called from the FastAPI backend, using asynchronous model requests and the `GEMINI_MODEL` setting. The project default is `gemini-3.5-flash-lite`; deployments can select another model supported by their Google AI Studio API key. The key is server-side only.

@@ -1,0 +1,78 @@
+%% AirAware AI architecture, verified against the current application source.
+%% Open-Meteo supplies modeled telemetry. Python calculates deterministic
+%% summaries. Gemini generates contextual language; it does not calculate AQI.
+%%{init: {"theme": "base", "themeVariables": {"background": "#F7F6F2", "primaryColor": "#E8E6DF", "primaryTextColor": "#292D29", "primaryBorderColor": "#72776F", "lineColor": "#5B625B", "secondaryColor": "#DCE5DA", "tertiaryColor": "#EEF1EA", "fontFamily": "Arial, sans-serif", "fontSize": "18px"}, "flowchart": {"nodeSpacing": 40, "rankSpacing": 48, "curve": "linear"}}}%%
+flowchart LR
+  User([User]):::neutral
+  Browser["React + TypeScript<br/>dashboard + four guides"]:::frontend
+  ApiClient["Vite API client<br/>proxy / public API URL"]:::frontend
+  User --> Browser --> ApiClient
+
+  subgraph Render["Render deployment boundary"]
+    direction TB
+    StaticSite["Static site: Vite-built React frontend"]:::frontend
+
+    subgraph Backend["Python web service: FastAPI"]
+      direction TB
+      Routes["FastAPI routes<br/>health · locations · air quality · advisors"]:::backend
+      RequestModels["Pydantic<br/>request models"]:::backend
+      AirService["AirQualityService<br/>cache · dedup · stale fallback"]:::backend
+      OpenClient["OpenMeteoClient<br/>async · max 4<br/>429 cooldown"]:::backend
+      Analytics["Python analytics<br/>AQI categories · pollutant ranking<br/>stagnation · relative windows"]:::analytics
+      Cache["Process caches<br/>telemetry/geo 15m · AI 30m<br/>stale data up to 24h"]:::cache
+      Context["Prompt context<br/>telemetry · profile · task"]:::backend
+      Advisor["Async Gemini service<br/>feature-specific prompts"]:::ai
+      GeminiSchema["Pydantic JSON<br/>grounding + feature checks"]:::backend
+
+      Routes --> RequestModels
+      RequestModels --> AirService
+      AirService --> OpenClient
+      OpenClient --> AirService
+      AirService --> Analytics
+      Analytics --> AirService
+      AirService <--> Cache
+      RequestModels --> Context
+      Context --> Advisor
+      Advisor --> GeminiSchema
+      GeminiSchema --> Routes
+    end
+  end
+
+  subgraph DataProviders["Open-Meteo APIs · environmental data"]
+    direction LR
+    Geo["Geocoding API<br/>city · coordinates · timezone"]:::environment
+    AQ["Air Quality API<br/>modeled AQ + pollutants/forecast"]:::environment
+    Weather["Weather API<br/>current + hourly dispersion"]:::environment
+  end
+
+  subgraph GeminiProvider["Google Gemini Developer API"]
+    direction LR
+    Model["Model setting<br/>GEMINI_<br/>MODEL"]:::ai
+    Features["Language only<br/>planner · indoor · explainer · chat"]:::ai
+    Model --> Features
+  end
+
+  ApiClient -->|GET search/telemetry · POST advisor| Routes
+  StaticSite -->|serves frontend bundle| Browser
+  AirService -->|selected report + forecast| Context
+  OpenClient --> Geo
+  OpenClient --> AQ
+  OpenClient --> Weather
+  Geo --> OpenClient
+  AQ --> OpenClient
+  Weather --> OpenClient
+  Advisor --> Model
+  GeminiSchema -->|validated response + server provenance| ApiClient
+
+  classDef neutral fill:#F7F6F2,stroke:#292D29,color:#292D29,stroke-width:1.5px;
+  classDef frontend fill:#F7F6F2,stroke:#315B46,color:#292D29,stroke-width:1.5px;
+  classDef backend fill:#E8E6DF,stroke:#777A70,color:#292D29,stroke-width:1.2px;
+  classDef environment fill:#DCE5DA,stroke:#315B46,color:#292D29,stroke-width:1.5px;
+  classDef analytics fill:#E4E9DE,stroke:#315B46,color:#292D29,stroke-width:1.5px;
+  classDef cache fill:#F1EFE9,stroke:#777A70,color:#292D29,stroke-dasharray:4 2;
+  classDef ai fill:#E6ECF2,stroke:#5B7896,color:#292D29,stroke-width:1.5px;
+
+  style Render fill:#FBFAF7,stroke:#8F958D,stroke-width:1.5px
+  style Backend fill:#F3F1EC,stroke:#777A70,stroke-width:1.5px
+  style DataProviders fill:#F2F5EF,stroke:#315B46,stroke-width:1.5px
+  style GeminiProvider fill:#F3F5F7,stroke:#5B7896,stroke-width:1.5px
