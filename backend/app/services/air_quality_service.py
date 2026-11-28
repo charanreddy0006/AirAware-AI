@@ -1,6 +1,8 @@
 """Air quality and geocoding orchestration service with 15-minute TTL caching."""
 
 import asyncio
+import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -21,6 +23,16 @@ from app.services.smog_analytics import (
     find_clean_air_windows,
     identify_dominant_pollutant,
 )
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ProviderSnapshot:
+    """Raw provider response and the time that provider response was retrieved."""
+
+    payload: dict[str, Any]
+    fetched_at: datetime
 
 
 def _opt_float(value: Any) -> float | None:
@@ -53,14 +65,22 @@ class AirQualityService:
         geocoding_provider: GeocodingProvider,
         air_quality_provider: AirQualityProvider,
         telemetry_cache: TTLStore[AirQualityReport],
-        stale_telemetry_cache: TTLStore[AirQualityReport] | None = None,
         geocoding_cache: TTLStore[LocationSearchResponse] | None = None,
+        air_quality_cache: TTLStore[ProviderSnapshot] | None = None,
+        stale_air_quality_cache: TTLStore[ProviderSnapshot] | None = None,
+        weather_cache: TTLStore[ProviderSnapshot] | None = None,
+        stale_weather_cache: TTLStore[ProviderSnapshot] | None = None,
     ) -> None:
         self._geocoding = geocoding_provider
         self._aq = air_quality_provider
         self._telemetry_cache = telemetry_cache
-        self._stale_telemetry_cache = stale_telemetry_cache
         self._geocoding_cache = geocoding_cache
+        self._air_quality_cache = air_quality_cache or TTLStore(maxsize=256, ttl_seconds=900)
+        self._stale_air_quality_cache = stale_air_quality_cache or TTLStore(
+            maxsize=256, ttl_seconds=86400
+        )
+        self._weather_cache = weather_cache or TTLStore(maxsize=256, ttl_seconds=900)
+        self._stale_weather_cache = stale_weather_cache or TTLStore(maxsize=256, ttl_seconds=86400)
         self._inflight: dict[str, asyncio.Task[AirQualityReport]] = {}
         self._inflight_lock = asyncio.Lock()
 
@@ -128,14 +148,22 @@ class AirQualityService:
 
     @staticmethod
     def _with_cache_provenance(report: AirQualityReport, location_name: str) -> AirQualityReport:
+        weather_provenance = report.weather_provenance
         return report.model_copy(
             update={
                 "location": report.location.model_copy(update={"name": location_name}),
                 "current_provenance": report.current_provenance.model_copy(
-                    update={"is_cached": True, "is_stale": False}
+                    update={"is_cached": True}
                 ),
                 "forecast_provenance": report.forecast_provenance.model_copy(
-                    update={"is_cached": True, "is_stale": False}
+                    update={"is_cached": True}
+                ),
+                "weather_provenance": (
+                    weather_provenance.model_copy(
+                        update={"is_cached": True}
+                    )
+                    if weather_provenance is not None
+                    else None
                 ),
             }
         )
@@ -148,44 +176,143 @@ class AirQualityService:
         timezone: str,
         location_name: str,
     ) -> AirQualityReport:
-        try:
-            raw = await self._aq.fetch_air_quality_and_weather(
-                latitude=latitude,
-                longitude=longitude,
-                timezone=timezone,
-            )
-        except Exception:
-            stale = self._stale_telemetry_cache.get(cache_key) if self._stale_telemetry_cache else None
-            if stale is not None:
-                return stale.model_copy(
-                    update={
-                        "location": stale.location.model_copy(update={"name": location_name}),
-                        "current_provenance": stale.current_provenance.model_copy(
-                            update={"is_cached": True, "is_stale": True}
-                        ),
-                        "forecast_provenance": stale.forecast_provenance.model_copy(
-                            update={"is_cached": True, "is_stale": True}
-                        ),
-                    }
+        aq_snapshot = self._air_quality_cache.get(cache_key)
+        weather_snapshot = self._weather_cache.get(cache_key)
+        aq_cached = aq_snapshot is not None
+        weather_cached = weather_snapshot is not None
+        aq_failure: BaseException | None = None
+        weather_failure: BaseException | None = None
+
+        fetch_aq = aq_snapshot is None
+        fetch_weather = weather_snapshot is None
+        tasks: list[asyncio.Task[dict[str, Any]]] = []
+        task_sources: list[str] = []
+        if fetch_aq:
+            tasks.append(asyncio.create_task(
+                self._aq.fetch_air_quality_payload(latitude, longitude, timezone)
+            ))
+            task_sources.append("air_quality")
+        if fetch_weather:
+            tasks.append(asyncio.create_task(
+                self._aq.fetch_weather_payload(latitude, longitude, timezone)
+            ))
+            task_sources.append("weather")
+
+        results = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
+        for source, result in zip(task_sources, results, strict=True):
+            if isinstance(result, BaseException):
+                if source == "air_quality":
+                    aq_failure = result
+                    aq_snapshot = self._stale_air_quality_cache.get(cache_key)
+                    if aq_snapshot is not None:
+                        aq_cached = True
+                else:
+                    weather_failure = result
+                    weather_snapshot = self._stale_weather_cache.get(cache_key)
+                    if weather_snapshot is not None:
+                        weather_cached = True
+                logger.log(
+                    logging.WARNING if (aq_snapshot if source == "air_quality" else weather_snapshot) else logging.ERROR,
+                    "Telemetry provider refresh failed; resolving its independent cache",
+                    extra={
+                        "event": "telemetry_provider_cache_hit" if (
+                            aq_snapshot if source == "air_quality" else weather_snapshot
+                        ) else "telemetry_provider_cache_miss",
+                        "provider": "Open-Meteo Air Quality" if source == "air_quality" else "Open-Meteo Weather",
+                        "error_type": type(result).__name__,
+                    },
                 )
-            raise
-        fetched_at = datetime.now(UTC)
-        aq_data = raw.get("air_quality") or {}
-        weather_data = raw.get("weather") or {}
+            else:
+                snapshot = ProviderSnapshot(payload=result, fetched_at=datetime.now(UTC))
+                if source == "air_quality":
+                    aq_snapshot = snapshot
+                    self._air_quality_cache.set(cache_key, snapshot)
+                    self._stale_air_quality_cache.set(cache_key, snapshot)
+                else:
+                    weather_snapshot = snapshot
+                    self._weather_cache.set(cache_key, snapshot)
+                    self._stale_weather_cache.set(cache_key, snapshot)
+
+        if aq_snapshot is None and weather_snapshot is None:
+            if aq_failure is not None:
+                raise aq_failure
+            if weather_failure is not None:
+                raise weather_failure
+            raise RuntimeError("No telemetry provider returned data.")
+
+        aq_data = aq_snapshot.payload if aq_snapshot is not None else {}
+        weather_data = weather_snapshot.payload if weather_snapshot is not None else {}
+        aq_stale = aq_failure is not None and aq_snapshot is not None
+        weather_stale = weather_failure is not None and weather_snapshot is not None
+        aq_rate_limited = self._is_rate_limit_error(aq_failure)
+        weather_rate_limited = self._is_rate_limit_error(weather_failure)
+        aq_provenance = self._provider_provenance(
+            "Open-Meteo Air Quality", aq_snapshot, data_kind="modeled_estimate",
+            is_stale=aq_stale, is_cached=aq_cached, rate_limited=aq_rate_limited,
+        )
+        weather_provenance = self._provider_provenance(
+            "Open-Meteo Weather", weather_snapshot, data_kind="modeled_estimate",
+            is_stale=weather_stale, is_cached=weather_cached, rate_limited=weather_rate_limited,
+        )
+        aq_forecast_provenance = self._provider_provenance(
+            "Open-Meteo Air Quality", aq_snapshot, data_kind="forecast",
+            is_stale=aq_stale, is_cached=aq_cached, rate_limited=aq_rate_limited,
+        )
 
         report = self._build_report(
             aq_data=aq_data,
             weather_data=weather_data,
             latitude=latitude,
             longitude=longitude,
-            timezone=str(aq_data.get("timezone") or timezone),
+            timezone=str(aq_data.get("timezone") or weather_data.get("timezone") or timezone),
             location_name=location_name,
-            fetched_at=fetched_at,
+            current_provenance=aq_provenance,
+            forecast_provenance=aq_forecast_provenance,
+            weather_provenance=weather_provenance,
         )
-        self._telemetry_cache.set(cache_key, report)
-        if self._stale_telemetry_cache is not None:
-            self._stale_telemetry_cache.set(cache_key, report)
+        if (
+            aq_snapshot is not None
+            and weather_snapshot is not None
+            and aq_failure is None
+            and weather_failure is None
+            and not aq_stale
+            and not weather_stale
+        ):
+            self._telemetry_cache.set(cache_key, report)
         return report
+
+    @staticmethod
+    def _is_rate_limit_error(error: BaseException | None) -> bool:
+        return bool(
+            getattr(error, "details", {}).get("rate_limited", False)
+            if error is not None else False
+        )
+
+    @staticmethod
+    def _provider_provenance(
+        provider: str,
+        snapshot: ProviderSnapshot | None,
+        *,
+        data_kind: str,
+        is_stale: bool,
+        is_cached: bool,
+        rate_limited: bool,
+    ) -> DataProvenance:
+        return DataProvenance(
+            provider=provider,
+            data_kind=data_kind,
+            observed_at=None,
+            fetched_at=snapshot.fetched_at if snapshot is not None else None,
+            is_available=snapshot is not None,
+            is_cached=is_cached,
+            is_stale=is_stale,
+            rate_limited=rate_limited,
+            station_note=(
+                "No successful telemetry retrieval is currently available from this provider."
+                if snapshot is None
+                else "Data supplied by Open-Meteo; current values are modeled estimates and forecast values are model output."
+            ),
+        )
 
     def _build_report(
         self,
@@ -196,7 +323,9 @@ class AirQualityService:
         longitude: float,
         timezone: str,
         location_name: str,
-        fetched_at: datetime,
+        current_provenance: DataProvenance,
+        forecast_provenance: DataProvenance,
+        weather_provenance: DataProvenance,
     ) -> AirQualityReport:
         """Parse raw Open-Meteo payloads without fabricating missing metrics."""
         aq_current = aq_data.get("current") or {}
@@ -260,27 +389,14 @@ class AirQualityService:
             stagnation_risk=inversion,
             clean_air_windows=clean_windows,
             hourly_forecast=hourly_forecast,
-            current_provenance=DataProvenance(
-                provider="Open-Meteo Air Quality & Weather",
-                data_kind="modeled_estimate",
-                observed_at=str(current_time) if current_time else None,
-                fetched_at=fetched_at,
-                is_cached=False,
-                station_note=(
-                    "Current values are gridded atmospheric model estimates from Open-Meteo "
-                    "(not physical ground-station observations)."
-                ),
+            current_provenance=current_provenance.model_copy(
+                update={"observed_at": str(aq_current.get("time")) if aq_current.get("time") else None}
             ),
-            forecast_provenance=DataProvenance(
-                provider="Open-Meteo Air Quality & Weather",
-                data_kind="forecast",
-                observed_at=forecast_start,
-                fetched_at=fetched_at,
-                is_cached=False,
-                station_note=(
-                    "48-hour hourly forecast from Open-Meteo atmospheric & weather models; "
-                    "actual local conditions may vary near traffic or industrial sources."
-                ),
+            forecast_provenance=forecast_provenance.model_copy(
+                update={"observed_at": forecast_start}
+            ),
+            weather_provenance=weather_provenance.model_copy(
+                update={"observed_at": str(weather_current.get("time")) if weather_current.get("time") else None}
             ),
         )
 

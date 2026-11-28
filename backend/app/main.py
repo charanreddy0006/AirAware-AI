@@ -19,7 +19,7 @@ from app.core.exceptions import register_exception_handlers
 from app.core.rate_limit import limiter
 from app.schemas.air_quality import AirQualityReport, LocationSearchResponse
 from app.services.advisor_service import GeminiAdvisorService
-from app.services.air_quality_service import AirQualityService
+from app.services.air_quality_service import AirQualityService, ProviderSnapshot
 from app.services.cache_service import TTLStore
 
 
@@ -39,21 +39,32 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         maxsize=256,
         ttl_seconds=settings.TELEMETRY_CACHE_TTL_SECONDS,
     )
-    stale_telemetry_cache: TTLStore[AirQualityReport] = TTLStore(
-        maxsize=256,
-        ttl_seconds=86400,
-    )
     geocoding_cache: TTLStore[LocationSearchResponse] = TTLStore(
         maxsize=256,
         ttl_seconds=settings.TELEMETRY_CACHE_TTL_SECONDS,
     )
     app.state.telemetry_cache = telemetry_cache
+    air_quality_cache: TTLStore[ProviderSnapshot] = TTLStore(
+        maxsize=256, ttl_seconds=settings.TELEMETRY_CACHE_TTL_SECONDS
+    )
+    stale_air_quality_cache: TTLStore[ProviderSnapshot] = TTLStore(
+        maxsize=256, ttl_seconds=86400
+    )
+    weather_cache: TTLStore[ProviderSnapshot] = TTLStore(
+        maxsize=256, ttl_seconds=settings.TELEMETRY_CACHE_TTL_SECONDS
+    )
+    stale_weather_cache: TTLStore[ProviderSnapshot] = TTLStore(
+        maxsize=256, ttl_seconds=86400
+    )
     app.state.air_quality_service = AirQualityService(
         geocoding_provider=open_meteo_client,
         air_quality_provider=open_meteo_client,
         telemetry_cache=telemetry_cache,
-        stale_telemetry_cache=stale_telemetry_cache,
         geocoding_cache=geocoding_cache,
+        air_quality_cache=air_quality_cache,
+        stale_air_quality_cache=stale_air_quality_cache,
+        weather_cache=weather_cache,
+        stale_weather_cache=stale_weather_cache,
     )
     app.state.advisor_service = GeminiAdvisorService(
         settings=settings,

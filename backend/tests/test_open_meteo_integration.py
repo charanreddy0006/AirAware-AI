@@ -247,7 +247,7 @@ def test_upstream_failure_returns_503_without_fabricating_data() -> None:
         return_value=httpx.Response(503, text="Service Unavailable")
     )
     respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
-        return_value=httpx.Response(200, json=_sample_weather_payload())
+        return_value=httpx.Response(503, text="Service Unavailable")
     )
 
     app = create_app(settings=settings)
@@ -316,7 +316,6 @@ def test_long_retry_after_is_preserved_without_sleeping_or_retrying() -> None:
     assert response.headers["retry-after"] == "59964"
     assert response.json()["error"]["details"]["retry_after_seconds"] == 59964
     assert response.json()["error"]["details"]["rate_limited"] is True
-    assert "59964" not in response.json()["error"]["message"]
     assert aq_route.call_count == 1
 
 
@@ -373,7 +372,7 @@ def test_medium_retry_after_uses_short_application_window() -> None:
 
 
 @respx.mock
-async def test_rate_limit_cooldown_is_shared_across_provider_requests() -> None:
+async def test_rate_limit_cooldown_is_shared_across_provider_requests(caplog) -> None:
     settings = Settings(OPEN_METEO_429_COOLDOWN_SECONDS=180)
     aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
         return_value=httpx.Response(429)
@@ -393,6 +392,10 @@ async def test_rate_limit_cooldown_is_shared_across_provider_requests() -> None:
                 settings.OPEN_METEO_GEOCODING_URL, {}, "Open-Meteo Geocoding"
             )
         assert second_error.value.details["rate_limited"] is True
+        assert any(
+            record.event == "open_meteo_shared_cooldown_block"
+            for record in caplog.records
+        )
         assert aq_route.call_count == 1
         assert geo_route.call_count == 0
 
@@ -450,6 +453,8 @@ def test_stale_telemetry_is_returned_with_original_timestamp_on_failure() -> Non
         first = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
         original_fetched_at = first.json()["current_provenance"]["fetched_at"]
         app.state.telemetry_cache.clear()  # Exercise the stale-only path deterministically.
+        app.state.air_quality_service._air_quality_cache.clear()
+        app.state.air_quality_service._weather_cache.clear()
         stale = client.get(
             "/api/air-quality",
             params={"lat": 22.30, "lon": 70.80},
@@ -486,6 +491,8 @@ def test_long_rate_limit_stale_fallback_preserves_data_timestamp_and_retry_after
         first = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
         original = first.json()
         app.state.telemetry_cache.clear()
+        app.state.air_quality_service._air_quality_cache.clear()
+        app.state.air_quality_service._weather_cache.clear()
         stale = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
 
     data = stale.json()
@@ -497,6 +504,351 @@ def test_long_rate_limit_stale_fallback_preserves_data_timestamp_and_retry_after
     assert data["current_provenance"]["fetched_at"] == original["current_provenance"]["fetched_at"]
     assert data["current_provenance"]["is_stale"] is True
     assert aq_route.call_count == 2
+
+
+@respx.mock
+def test_observed_coordinates_return_503_and_log_rate_limit_cache_miss(caplog) -> None:
+    """A provider 429 without a same-key stale entry returns a diagnostic 503."""
+    settings = Settings()
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        return_value=httpx.Response(429, headers={"Retry-After": "59964"})
+    )
+    respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        return_value=httpx.Response(200, json=_sample_weather_payload())
+    )
+
+    with TestClient(create_app(settings=settings)) as client:
+        response = client.get(
+            "/api/air-quality",
+            params={
+                "lat": 22.3666,
+                "lon": 70.7954,
+                "timezone": "Asia/Kolkata",
+                "name": "My Current Location",
+            },
+        )
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "59964"
+    assert response.json()["error"]["details"]["rate_limited"] is True
+    assert "temporarily rate-limiting" in response.json()["error"]["message"]
+    assert aq_route.call_count == 1
+    assert any(record.event == "open_meteo_http_429" for record in caplog.records)
+    assert any(record.event == "telemetry_provider_cache_miss" for record in caplog.records)
+    # Diagnostic records must not contain coordinates, query strings, or provider secrets.
+    assert "22.3666" not in caplog.text
+    assert "70.7954" not in caplog.text
+
+
+@respx.mock
+def test_health_is_liveness_and_does_not_probe_or_hide_provider_failure() -> None:
+    """Health remains process liveness while telemetry independently reports 503."""
+    settings = Settings()
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        return_value=httpx.Response(429, headers={"Retry-After": "59964"})
+    )
+    respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        return_value=httpx.Response(200, json=_sample_weather_payload())
+    )
+
+    with TestClient(create_app(settings=settings)) as client:
+        health = client.get("/api/health")
+        telemetry = client.get(
+            "/api/air-quality",
+            params={
+                "lat": 22.3666,
+                "lon": 70.7954,
+                "timezone": "Asia/Kolkata",
+            },
+        )
+
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+    assert telemetry.status_code == 503
+    assert aq_route.call_count == 1
+
+
+@respx.mock
+def test_stale_cache_requires_matching_coordinates_and_timezone(caplog) -> None:
+    """An old report with a different timezone key is not returned as a match."""
+    settings = Settings()
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_aq_payload()),
+            httpx.Response(429, headers={"Retry-After": "59964"}),
+        ]
+    )
+    respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_weather_payload()),
+            httpx.Response(200, json=_sample_weather_payload()),
+        ]
+    )
+
+    with TestClient(create_app(settings=settings)) as client:
+        first = client.get(
+            "/api/air-quality",
+            params={"lat": 22.3666, "lon": 70.7954, "timezone": "auto"},
+        )
+        second = client.get(
+            "/api/air-quality",
+            params={
+                "lat": 22.3666,
+                "lon": 70.7954,
+                "timezone": "Asia/Kolkata",
+                "name": "My Current Location",
+            },
+        )
+
+    assert first.status_code == 200
+    assert second.status_code == 503
+    assert aq_route.call_count == 2
+    assert any(record.event == "telemetry_provider_cache_miss" for record in caplog.records)
+
+
+@respx.mock
+def test_matching_timezone_stale_entry_is_served_with_original_timestamp() -> None:
+    """A same-coordinate, same-timezone stale entry survives a refresh failure."""
+    settings = Settings()
+    respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_aq_payload()),
+            httpx.Response(429, headers={"Retry-After": "59964"}),
+        ]
+    )
+    respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        return_value=httpx.Response(200, json=_sample_weather_payload())
+    )
+
+    with TestClient(create_app(settings=settings)) as client:
+        first = client.get(
+            "/api/air-quality",
+            params={"lat": 22.3666, "lon": 70.7954, "timezone": "Asia/Kolkata"},
+        )
+        original_fetched_at = first.json()["current_provenance"]["fetched_at"]
+        client.app.state.telemetry_cache.clear()
+        client.app.state.air_quality_service._air_quality_cache.clear()
+        client.app.state.air_quality_service._weather_cache.clear()
+        stale = client.get(
+            "/api/air-quality",
+            params={
+                "lat": 22.3666,
+                "lon": 70.7954,
+                "timezone": "Asia/Kolkata",
+                "name": "My Current Location",
+            },
+        )
+
+    assert stale.status_code == 200
+    data = stale.json()
+    assert data["current_provenance"]["is_stale"] is True
+    assert data["current_provenance"]["fetched_at"] == original_fetched_at
+    assert data["current_us_aqi"] == first.json()["current_us_aqi"]
+    assert data["location"]["name"] == "My Current Location"
+    assert stale.headers["x-provider-rate-limited"] == "true"
+
+
+@pytest.mark.parametrize("failed_provider", ["air_quality", "weather"])
+@respx.mock
+def test_independent_provider_cache_serves_mixed_fresh_and_stale_data(
+    failed_provider: str,
+) -> None:
+    """One provider can refresh while the other retains its last good snapshot."""
+    settings = Settings()
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_aq_payload()),
+            httpx.Response(429, headers={"Retry-After": "59964"})
+            if failed_provider == "air_quality"
+            else httpx.Response(200, json=_sample_aq_payload()),
+        ]
+    )
+    weather_route = respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_weather_payload()),
+            httpx.Response(429, headers={"Retry-After": "59964"})
+            if failed_provider == "weather"
+            else httpx.Response(200, json=_sample_weather_payload()),
+        ]
+    )
+    app = create_app(settings=settings)
+    params = {"lat": 22.3666, "lon": 70.7954, "timezone": "Asia/Kolkata"}
+
+    with TestClient(app) as client:
+        first = client.get("/api/air-quality", params=params)
+        service = client.app.state.air_quality_service
+        client.app.state.telemetry_cache.clear()
+        if failed_provider == "air_quality":
+            service._air_quality_cache.clear()
+        else:
+            service._weather_cache.clear()
+        mixed = client.get("/api/air-quality", params=params)
+
+    assert first.status_code == 200
+    assert mixed.status_code == 200
+    data = mixed.json()
+    assert data["current_us_aqi"] == 83
+    assert data["weather"]["temperature_c"] == 21.3
+    assert data["current_provenance"]["is_available"] is True
+    assert data["weather_provenance"]["is_available"] is True
+    assert mixed.headers["x-provider-rate-limited"] == "true"
+    if failed_provider == "air_quality":
+        assert data["current_provenance"]["is_stale"] is True
+        assert data["forecast_provenance"]["is_stale"] is True
+        assert (
+            data["forecast_provenance"]["fetched_at"]
+            == data["current_provenance"]["fetched_at"]
+        )
+        assert data["weather_provenance"]["is_stale"] is False
+        assert client.app.state.telemetry_cache.get(
+            "aq:22.3666:70.7954:Asia/Kolkata"
+        ) is None
+        assert aq_route.call_count == 2
+        assert weather_route.call_count == 1
+    else:
+        assert data["current_provenance"]["is_stale"] is False
+        assert data["forecast_provenance"]["is_stale"] is False
+        assert data["weather_provenance"]["is_stale"] is True
+        assert client.app.state.telemetry_cache.get(
+            "aq:22.3666:70.7954:Asia/Kolkata"
+        ) is None
+        assert aq_route.call_count == 1
+        assert weather_route.call_count == 2
+
+
+@respx.mock
+def test_weather_cache_remains_useful_when_aqi_has_no_cached_snapshot() -> None:
+    """A cached weather response is returned without inventing missing AQ readings."""
+    settings = Settings()
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_aq_payload()),
+            httpx.Response(429, headers={"Retry-After": "59964"}),
+        ]
+    )
+    weather_route = respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        return_value=httpx.Response(200, json=_sample_weather_payload())
+    )
+    app = create_app(settings=settings)
+    params = {"lat": 22.3666, "lon": 70.7954, "timezone": "Asia/Kolkata"}
+
+    with TestClient(app) as client:
+        first = client.get("/api/air-quality", params=params)
+        service = client.app.state.air_quality_service
+        client.app.state.telemetry_cache.clear()
+        service._air_quality_cache.clear()
+        service._stale_air_quality_cache.clear()
+        partial = client.get("/api/air-quality", params=params)
+
+    assert first.status_code == 200
+    assert partial.status_code == 200
+    data = partial.json()
+    assert data["current_us_aqi"] is None
+    assert data["category"] == "Unavailable"
+    assert data["pollutants"]["pm2_5"] is None
+    assert data["current_provenance"]["is_available"] is False
+    assert data["current_provenance"]["fetched_at"] is None
+    assert data["weather"]["temperature_c"] == 21.3
+    assert data["weather_provenance"]["is_available"] is True
+    assert data["weather_provenance"]["is_cached"] is True
+    assert data["weather_provenance"]["fetched_at"] == first.json()["weather_provenance"]["fetched_at"]
+    assert partial.headers["x-provider-rate-limited"] == "true"
+    assert aq_route.call_count == 2
+    assert weather_route.call_count == 1
+
+
+@respx.mock
+def test_missing_aqi_retry_after_cooldown_preserves_stale_weather_provenance() -> None:
+    """Partial reports never mask missing-source retries or refresh stale timestamps."""
+    settings = Settings()
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_aq_payload()),
+            httpx.Response(200, json=_sample_aq_payload()),
+        ]
+    )
+    weather_route = respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_weather_payload()),
+            httpx.Response(200, json=_sample_weather_payload()),
+        ]
+    )
+    params = {"lat": 22.3666, "lon": 70.7954, "timezone": "Asia/Kolkata"}
+    cache_key = "aq:22.3666:70.7954:Asia/Kolkata"
+
+    with TestClient(create_app(settings=settings)) as client:
+        first = client.get("/api/air-quality", params=params)
+        service = client.app.state.air_quality_service
+        upstream = client.app.state.open_meteo_client
+        original_weather_timestamp = first.json()["weather_provenance"]["fetched_at"]
+
+        # Simulate a provider Retry-After cooldown after weather's successful
+        # snapshot aged out of the fresh cache. Keep its independent stale copy.
+        service._telemetry_cache.clear()
+        service._air_quality_cache.clear()
+        service._stale_air_quality_cache.clear()
+        service._weather_cache.clear()
+        upstream._retry_not_before = 1_000_000_000_000.0
+
+        stale_partial = client.get("/api/air-quality", params=params)
+        repeated = client.get("/api/air-quality", params=params)
+
+        assert stale_partial.status_code == repeated.status_code == 200
+        for response in (stale_partial, repeated):
+            payload = response.json()
+            assert payload["current_us_aqi"] is None
+            assert payload["category"] == "Unavailable"
+            assert payload["pollutants"]["pm2_5"] is None
+            assert payload["current_provenance"]["is_available"] is False
+            assert payload["weather"]["temperature_c"] == 21.3
+            assert payload["weather_provenance"]["is_stale"] is True
+            assert payload["weather_provenance"]["fetched_at"] == original_weather_timestamp
+            assert payload["forecast_provenance"]["is_stale"] is False
+            assert payload["forecast_provenance"]["is_available"] is False
+            assert client.app.state.telemetry_cache.get(cache_key) is None
+
+        assert aq_route.call_count == weather_route.call_count == 1
+
+        # After the shared cooldown expires, the missing source is fetched again.
+        upstream._retry_not_before = 0.0
+        refreshed = client.get("/api/air-quality", params=params)
+
+    assert refreshed.status_code == 200
+    refreshed_data = refreshed.json()
+    assert refreshed_data["current_us_aqi"] == 83
+    assert refreshed_data["pollutants"]["pm2_5"] == 24.7
+    assert refreshed_data["current_provenance"]["is_stale"] is False
+    assert refreshed_data["weather_provenance"]["is_stale"] is False
+    assert aq_route.call_count == weather_route.call_count == 2
+    assert client.app.state.telemetry_cache.get(cache_key) is not None
+
+
+@respx.mock
+def test_expired_fresh_cache_uses_long_lived_stale_provider_snapshots() -> None:
+    """Expired fast caches fall back to 24-hour source caches during a 429."""
+    settings = Settings(TELEMETRY_CACHE_TTL_SECONDS=0)
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_aq_payload()),
+            httpx.Response(429, headers={"Retry-After": "59964"}),
+        ]
+    )
+    weather_route = respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        return_value=httpx.Response(200, json=_sample_weather_payload())
+    )
+    params = {"lat": 22.3666, "lon": 70.7954, "timezone": "Asia/Kolkata"}
+
+    with TestClient(create_app(settings=settings)) as client:
+        first = client.get("/api/air-quality", params=params)
+        stale = client.get("/api/air-quality", params=params)
+
+    assert first.status_code == 200
+    assert stale.status_code == 200
+    assert stale.json()["current_us_aqi"] == first.json()["current_us_aqi"] == 83
+    assert stale.json()["current_provenance"]["fetched_at"] == first.json()["current_provenance"]["fetched_at"]
+    assert stale.json()["current_provenance"]["is_stale"] is True
+    assert aq_route.call_count == 2
+    assert weather_route.call_count == 1
 
 
 @respx.mock

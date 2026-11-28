@@ -53,7 +53,7 @@ export function ErrorBanner({
             {rateLimited
               ? hasPreviousData
                 ? "Open-Meteo is temporarily rate-limiting requests. Showing the last successful retrieval."
-                : "Open-Meteo is temporarily rate-limiting requests. Environmental data is unavailable right now."
+                : "Open-Meteo is temporarily rate-limiting requests. Air-quality readings may be unavailable; any available weather data is labeled separately."
               : hasPreviousData
                 ? `${message} The displayed report is the last successful result and may be out of date.`
                 : message}

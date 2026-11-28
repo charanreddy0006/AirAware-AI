@@ -17,6 +17,7 @@ export function App() {
     loading,
     error,
     stale,
+    refreshFailed,
     rateLimited,
     retryAllowed,
     lastUpdated,
@@ -46,7 +47,7 @@ export function App() {
           <ErrorBanner
             message={error}
             onRetry={refresh}
-            hasPreviousData={Boolean(report)}
+            hasPreviousData={Boolean(report && report.current_provenance.is_available !== false)}
             rateLimited={rateLimited}
             retryAllowed={retryAllowed}
             lastUpdated={lastUpdated}
@@ -67,6 +68,8 @@ export function App() {
             <WeatherStagnationPanel
               weather={report.weather}
               stagnationRisk={report.stagnation_risk}
+              provenance={report.weather_provenance}
+              refreshFailed={refreshFailed}
             />
 
             <ForecastSection

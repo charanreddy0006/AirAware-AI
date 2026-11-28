@@ -4,9 +4,11 @@ export interface DataProvenance {
   provider: string;
   data_kind: DataKind;
   observed_at: string | null;
-  fetched_at: string;
+  fetched_at: string | null;
+  is_available?: boolean;
   is_cached: boolean;
   is_stale?: boolean;
+  rate_limited?: boolean;
   station_note: string;
 }
 
@@ -107,6 +109,7 @@ export interface AirQualityReport {
   hourly_forecast: HourlyForecastPoint[];
   current_provenance: DataProvenance;
   forecast_provenance: DataProvenance;
+  weather_provenance?: DataProvenance | null;
   health_disclaimer: string;
 }
 

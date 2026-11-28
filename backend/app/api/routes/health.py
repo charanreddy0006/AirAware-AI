@@ -1,4 +1,4 @@
-"""Health and readiness endpoint."""
+"""Application liveness endpoint; it does not probe external telemetry providers."""
 
 from datetime import UTC, datetime
 from typing import Annotated
@@ -11,11 +11,15 @@ from app.schemas.common import HealthResponse
 router = APIRouter(tags=["health"])
 
 
-@router.get("/health", response_model=HealthResponse, summary="Service health check")
+@router.get(
+    "/health",
+    response_model=HealthResponse,
+    summary="Application liveness (external providers are not probed)",
+)
 async def health_check(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> HealthResponse:
-    """Return service status and non-sensitive configuration readiness."""
+    """Return process status and safe configuration metadata without upstream calls."""
     return HealthResponse(
         status="ok",
         app_name=settings.APP_NAME,

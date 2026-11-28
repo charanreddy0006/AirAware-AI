@@ -14,13 +14,22 @@ class GeocodingProvider(Protocol):
 
 
 class AirQualityProvider(Protocol):
-    """Contract for fetching raw air-quality and weather payloads."""
+    """Contract for fetching independent air-quality and weather payloads."""
 
-    async def fetch_air_quality_and_weather(
+    async def fetch_air_quality_payload(
         self,
         latitude: float,
         longitude: float,
         timezone: str = "auto",
     ) -> dict:
-        """Fetch raw atmospheric and meteorological telemetry for coordinates."""
+        """Fetch raw modeled air-quality telemetry for coordinates."""
+        ...
+
+    async def fetch_weather_payload(
+        self,
+        latitude: float,
+        longitude: float,
+        timezone: str = "auto",
+    ) -> dict:
+        """Fetch raw weather telemetry for coordinates."""
         ...

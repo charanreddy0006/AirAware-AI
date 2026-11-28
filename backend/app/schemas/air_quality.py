@@ -122,6 +122,7 @@ class AirQualityReport(BaseModel):
     hourly_forecast: list[HourlyForecastPoint] = Field(default_factory=list)
     current_provenance: DataProvenance
     forecast_provenance: DataProvenance
+    weather_provenance: DataProvenance | None = None
     health_disclaimer: str = (
         "Informational environmental guidance only — not medical advice or a clinical diagnosis. "
         "Consult a qualified healthcare professional for acute respiratory symptoms."

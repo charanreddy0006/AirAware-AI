@@ -1,10 +1,12 @@
 import { Compass, Droplets, Layers, Thermometer, Wind } from "lucide-react";
-import type { AtmosphericStagnationRisk, WeatherSnapshot } from "../types/airQuality";
+import type { AtmosphericStagnationRisk, DataProvenance, WeatherSnapshot } from "../types/airQuality";
 import { getStagnationBadgeStyle } from "../utils/aqi";
 
 interface WeatherStagnationPanelProps {
   weather: WeatherSnapshot;
   stagnationRisk: AtmosphericStagnationRisk;
+  provenance?: DataProvenance | null;
+  refreshFailed?: boolean;
 }
 
 function formatMetric(value: number | null, unit: string, decimals = 1): string {
@@ -15,6 +17,8 @@ function formatMetric(value: number | null, unit: string, decimals = 1): string 
 export function WeatherStagnationPanel({
   weather,
   stagnationRisk,
+  provenance,
+  refreshFailed = false,
 }: WeatherStagnationPanelProps) {
   const badgeStyle = getStagnationBadgeStyle(stagnationRisk.risk_level);
 
@@ -37,6 +41,14 @@ export function WeatherStagnationPanel({
           Stagnation risk: {stagnationRisk.risk_level}
         </span>
       </div>
+
+      {provenance && (
+        <p className="text-[11px] text-[#777A70]" aria-label="Weather data provenance">
+          {provenance.is_available === false
+            ? "Weather data unavailable"
+            : `${provenance.is_stale ? "Stale cached weather" : refreshFailed ? "Last successful weather · Refresh failed" : provenance.is_cached ? "Cached weather" : "Live weather"}${provenance.fetched_at ? ` · Last updated ${new Date(provenance.fetched_at).toLocaleString()}` : ""}`}
+        </p>
+      )}
 
       <div className="border-y border-[#E8E6DF]">
         <div className="grid grid-cols-2 divide-y divide-[#E8E6DF] lg:grid-cols-4 lg:divide-x lg:divide-y-0">

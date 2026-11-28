@@ -29,7 +29,11 @@ export function Header({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const sensitivityCount = profile.sensitivities.length;
-  const dataStatus = stale
+  const dataStatus = report?.current_provenance.is_available === false
+    ? report.weather_provenance?.is_available
+      ? "Partial"
+      : "Unavailable"
+    : stale
     ? "Stale"
     : loading
       ? "Refreshing"

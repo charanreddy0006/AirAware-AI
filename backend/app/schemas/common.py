@@ -20,9 +20,14 @@ class DataProvenance(BaseModel):
         default=None,
         description="ISO timestamp of the observation or valid forecast hour in local/UTC time.",
     )
-    fetched_at: datetime = Field(..., description="UTC timestamp when the backend retrieved data.")
+    fetched_at: datetime | None = Field(
+        default=None,
+        description="UTC timestamp of the last successful retrieval, if available.",
+    )
+    is_available: bool = Field(default=True, description="Whether provider telemetry is available.")
     is_cached: bool = Field(default=False, description="Whether served from backend TTL cache.")
     is_stale: bool = Field(default=False, description="Whether the cache TTL expired before this response was served.")
+    rate_limited: bool = Field(default=False, description="Whether this provider blocked refresh due to its rate limit.")
     station_note: str = Field(
         default=(
             "Values are gridded atmospheric model estimates/forecasts from Open-Meteo; "

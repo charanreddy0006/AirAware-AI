@@ -44,6 +44,7 @@ export function useAirQualityDashboard() {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [stale, setStale] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [rateLimited, setRateLimited] = useState(false);
   const [retryAllowed, setRetryAllowed] = useState(true);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
@@ -106,8 +107,14 @@ export function useAirQualityDashboard() {
     fetchAirQuality(location, controller.signal)
       .then(({ report: data, rateLimited: providerRateLimited, retryAfterSeconds }) => {
         setReport(data);
-        setLastUpdated(data.current_provenance.fetched_at ?? null);
-        const isStale = Boolean(data.current_provenance.is_stale);
+        setRefreshFailed(false);
+        const latestSuccessfulFetch = data.current_provenance.fetched_at
+          ?? data.weather_provenance?.fetched_at
+          ?? null;
+        setLastUpdated(latestSuccessfulFetch);
+        const isStale = Boolean(
+          data.current_provenance.is_stale || data.weather_provenance?.is_stale
+        );
         setRateLimited(providerRateLimited);
         if (providerRateLimited) {
           scheduleRetry(retryAfterSeconds ?? 180);
@@ -116,11 +123,15 @@ export function useAirQualityDashboard() {
           setRetryAllowed(true);
         }
         setStale(isStale);
-        setError(isStale
-          ? providerRateLimited
-            ? "Open-Meteo is temporarily rate-limiting environmental data requests."
-            : "Open-Meteo is temporarily unavailable. Showing the last successful telemetry retrieval."
-          : null);
+        setError(providerRateLimited
+          ? data.current_provenance.is_available === false
+            ? "Open-Meteo is rate-limiting air-quality data. AQI and pollutant readings are unavailable; any displayed weather is separately labeled."
+            : "Open-Meteo is temporarily rate-limiting requests. Cached or unavailable sources are labeled separately."
+          : data.current_provenance.is_available === false
+            ? "Air-quality readings are unavailable. Any displayed weather data is separately attributed."
+            : isStale
+              ? "Open-Meteo is temporarily unavailable. Showing the last successful source retrievals with their timestamps."
+              : null);
         setLoading(false);
         requestPending.current = false;
       })
@@ -139,8 +150,17 @@ export function useAirQualityDashboard() {
           clearRetryTimer();
           setRetryAllowed(true);
         }
-        setLastUpdated(reportRef.current?.current_provenance.fetched_at ?? null);
-        setStale(report !== null);
+        setLastUpdated(
+          reportRef.current?.current_provenance.fetched_at
+          ?? reportRef.current?.weather_provenance?.fetched_at
+          ?? null
+        );
+        setRefreshFailed(reportRef.current !== null);
+        setStale(Boolean(
+          reportRef.current?.current_provenance.is_stale
+          || reportRef.current?.weather_provenance?.is_stale
+          || reportRef.current
+        ));
         setLoading(false);
         requestPending.current = false;
       });
@@ -154,6 +174,7 @@ export function useAirQualityDashboard() {
     loading,
     error,
     stale,
+    refreshFailed,
     rateLimited,
     retryAllowed,
     lastUpdated,

@@ -89,6 +89,15 @@ function buildSampleReport(overrides?: Partial<AirQualityReport>): AirQualityRep
       is_cached: false,
       station_note: "48-hour model forecast.",
     },
+    weather_provenance: {
+      provider: "Open-Meteo Weather",
+      data_kind: "modeled_estimate",
+      observed_at: "2026-11-27T08:30",
+      fetched_at: "2026-11-27T03:00:00Z",
+      is_cached: false,
+      is_stale: false,
+      station_note: "Weather model estimate.",
+    },
     health_disclaimer: "Informational environmental guidance only — not medical advice.",
     ...overrides,
   };
@@ -236,6 +245,11 @@ describe("AirAware AI Phase 3 Dashboard", () => {
         is_cached: true,
         is_stale: true,
       },
+      weather_provenance: {
+        ...buildSampleReport().weather_provenance!,
+        is_cached: true,
+        is_stale: true,
+      },
     });
     const fetchMock = vi.fn()
       .mockResolvedValueOnce({ ok: true, json: async () => buildSampleReport() })
@@ -265,7 +279,7 @@ describe("AirAware AI Phase 3 Dashboard", () => {
       expect(screen.getByText(/Cached data · Last updated/)).toBeInTheDocument();
       expect(
         screen.getByText(
-          `Cached data · Last updated ${new Date(staleReport.current_provenance.fetched_at).toLocaleString()}`
+          `Cached data · Last updated ${new Date(staleReport.current_provenance.fetched_at ?? "").toLocaleString()}`
         )
       ).toBeInTheDocument();
       expect(screen.getByText(/Refresh failed; this report is stale/i)).toBeInTheDocument();
@@ -286,6 +300,66 @@ describe("AirAware AI Phase 3 Dashboard", () => {
     }
   });
 
+  it("shows available weather with provenance when AQ data is rate-limited and unavailable", async () => {
+    const partial = buildSampleReport({
+      current_us_aqi: null,
+      current_european_aqi: null,
+      category: "Unavailable",
+      severity: "unavailable",
+      dominant_pollutant: null,
+      pollutants: {
+        pm2_5: null,
+        pm10: null,
+        nitrogen_dioxide: null,
+        sulphur_dioxide: null,
+        ozone: null,
+        carbon_monoxide: null,
+      },
+      hourly_forecast: [],
+      clean_air_windows: [],
+      current_provenance: {
+        ...buildSampleReport().current_provenance,
+        fetched_at: null,
+        is_available: false,
+        rate_limited: true,
+      },
+      forecast_provenance: {
+        ...buildSampleReport().forecast_provenance,
+        fetched_at: null,
+        is_available: false,
+        rate_limited: true,
+      },
+      weather_provenance: {
+        provider: "Open-Meteo Weather",
+        data_kind: "modeled_estimate",
+        observed_at: "2026-11-27T08:30",
+        fetched_at: "2026-11-27T03:00:00Z",
+        is_available: true,
+        is_cached: true,
+        is_stale: true,
+        rate_limited: true,
+        station_note: "Weather model estimate.",
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      headers: new Headers({
+        "Retry-After": "57676",
+        "X-Provider-Rate-Limited": "true",
+      }),
+      json: async () => partial,
+    }));
+
+    render(<App />);
+
+    expect(await screen.findByText("N/A")).toBeInTheDocument();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("rate-limiting");
+    expect(screen.getByText(/Stale cached weather · Last updated/)).toBeInTheDocument();
+    expect(screen.getByText(/No successful air-quality retrieval is available/i)).toBeInTheDocument();
+    expect(screen.queryByText(/57676|16 hours/i)).not.toBeInTheDocument();
+  });
+
   it("keeps the previous report but labels it stale when refresh fails", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce({ ok: true, json: async () => buildSampleReport() })
@@ -301,6 +375,7 @@ describe("AirAware AI Phase 3 Dashboard", () => {
     expect(await screen.findByText("Refresh Failed — Showing Stale Data")).toBeInTheDocument();
     expect(screen.getByText("168")).toBeInTheDocument();
     expect(screen.getByText(/Refresh failed; this report is stale/i)).toBeInTheDocument();
+    expect(screen.getByText(/Last successful weather · Refresh failed/)).toBeInTheDocument();
     expect(screen.queryByText(/Retrieved live/)).not.toBeInTheDocument();
   });
 
@@ -320,6 +395,11 @@ describe("AirAware AI Phase 3 Dashboard", () => {
             is_cached: true,
             is_stale: true,
           },
+          weather_provenance: {
+            ...buildSampleReport().weather_provenance!,
+            is_cached: true,
+            is_stale: true,
+          },
         }),
       })
     );
@@ -327,7 +407,7 @@ describe("AirAware AI Phase 3 Dashboard", () => {
     render(<App />);
 
     expect(await screen.findByText(/Showing Stale Data/)).toBeInTheDocument();
-    expect(screen.getByText(/last successful telemetry retrieval/i)).toBeInTheDocument();
+    expect(screen.getByText(/last successful retrieval/i)).toBeInTheDocument();
     expect(screen.getByText(/Stale cached forecast/)).toBeInTheDocument();
     expect(screen.queryByText(/Retrieved live/)).not.toBeInTheDocument();
   });

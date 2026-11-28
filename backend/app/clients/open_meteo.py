@@ -1,6 +1,7 @@
 """Async Open-Meteo client for Geocoding, Air Quality, and Weather APIs."""
 
 import asyncio
+import logging
 import math
 import random
 import time
@@ -30,6 +31,7 @@ _WEATHER_HOURLY_VARS = (
 
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 _SHORT_RETRY_AFTER_SECONDS = 2
+logger = logging.getLogger(__name__)
 
 
 class OpenMeteoClient:
@@ -94,6 +96,14 @@ class OpenMeteoClient:
                     and exc.response.status_code == 429
                 )
                 if is_rate_limit:
+                    logger.warning(
+                        "Open-Meteo returned HTTP 429",
+                        extra={
+                            "event": "open_meteo_http_429",
+                            "provider": provider,
+                            "retry_after_seconds": retry_after_seconds,
+                        },
+                    )
                     application_window = self._settings.OPEN_METEO_429_COOLDOWN_SECONDS
                     if retry_after_seconds is None:
                         # A missing/malformed provider delay is handled conservatively. Avoid
@@ -200,6 +210,14 @@ class OpenMeteoClient:
                 await asyncio.sleep(delay + 0.01)
                 continue
             remaining = math.ceil(delay)
+            logger.warning(
+                "Open-Meteo request blocked by shared cooldown",
+                extra={
+                    "event": "open_meteo_shared_cooldown_block",
+                    "provider": provider,
+                    "retry_after_seconds": remaining,
+                },
+            )
             raise UpstreamUnavailableError(
                 provider,
                 "Open-Meteo is temporarily rate-limiting environmental data requests.",
@@ -248,38 +266,11 @@ class OpenMeteoClient:
         timezone: str = "auto",
     ) -> dict[str, Any]:
         """Fetch Open-Meteo Air Quality and Weather 48-hour payloads concurrently."""
-        aq_params = {
-            "latitude": latitude,
-            "longitude": longitude,
-            "current": _AIR_QUALITY_VARS,
-            "hourly": _AIR_QUALITY_VARS,
-            "forecast_hours": 48,
-            "timezone": timezone,
-        }
-        weather_params = {
-            "latitude": latitude,
-            "longitude": longitude,
-            "current": _WEATHER_CURRENT_VARS,
-            "hourly": _WEATHER_HOURLY_VARS,
-            "forecast_hours": 48,
-            "timezone": timezone,
-        }
-
         tasks = (
             asyncio.create_task(
-                self._get_json(
-                    self._settings.OPEN_METEO_AIR_QUALITY_URL,
-                    params=aq_params,
-                    provider="Open-Meteo Air Quality",
-                )
+                self.fetch_air_quality_payload(latitude, longitude, timezone)
             ),
-            asyncio.create_task(
-                self._get_json(
-                    self._settings.OPEN_METEO_WEATHER_URL,
-                    params=weather_params,
-                    provider="Open-Meteo Weather",
-                )
-            ),
+            asyncio.create_task(self.fetch_weather_payload(latitude, longitude, timezone)),
         )
         try:
             aq_payload, weather_payload = await asyncio.gather(*tasks)
@@ -289,3 +280,45 @@ class OpenMeteoClient:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
         return {"air_quality": aq_payload, "weather": weather_payload}
+
+    async def fetch_air_quality_payload(
+        self,
+        latitude: float,
+        longitude: float,
+        timezone: str = "auto",
+    ) -> dict[str, Any]:
+        """Fetch only Open-Meteo modeled air-quality data."""
+        params = {
+            "latitude": latitude,
+            "longitude": longitude,
+            "current": _AIR_QUALITY_VARS,
+            "hourly": _AIR_QUALITY_VARS,
+            "forecast_hours": 48,
+            "timezone": timezone,
+        }
+        return await self._get_json(
+            self._settings.OPEN_METEO_AIR_QUALITY_URL,
+            params=params,
+            provider="Open-Meteo Air Quality",
+        )
+
+    async def fetch_weather_payload(
+        self,
+        latitude: float,
+        longitude: float,
+        timezone: str = "auto",
+    ) -> dict[str, Any]:
+        """Fetch only Open-Meteo weather and dispersion data."""
+        params = {
+            "latitude": latitude,
+            "longitude": longitude,
+            "current": _WEATHER_CURRENT_VARS,
+            "hourly": _WEATHER_HOURLY_VARS,
+            "forecast_hours": 48,
+            "timezone": timezone,
+        }
+        return await self._get_json(
+            self._settings.OPEN_METEO_WEATHER_URL,
+            params=params,
+            provider="Open-Meteo Weather",
+        )

@@ -11,6 +11,11 @@ interface AqiHeroProps {
 export function AqiHero({ report, profile, stale, refreshing }: AqiHeroProps) {
   const theme = getAqiTheme(report.category);
   const guidance = getDeterministicGuidance(report.category, profile);
+  const staleAqi = Boolean(
+    report.current_provenance.is_stale
+    || (stale && report.current_provenance.is_available !== false && !report.weather_provenance?.is_stale)
+  );
+  const fetchedAt = report.current_provenance.fetched_at;
 
   return (
     <section
@@ -38,7 +43,7 @@ export function AqiHero({ report, profile, stale, refreshing }: AqiHeroProps) {
             {report.location.longitude.toFixed(2)}°E • {report.location.timezone}
           </p>
           <p className="tabular-nums">
-            Observed {report.current_provenance.observed_at ?? "Unavailable"} · {stale
+            Observed {report.current_provenance.observed_at ?? "Unavailable"} · {staleAqi
               ? "Stale"
               : refreshing
                 ? "Refreshing"
@@ -112,8 +117,10 @@ export function AqiHero({ report, profile, stale, refreshing }: AqiHeroProps) {
             {report.current_provenance.station_note}
           </p>
           <p className="text-[11px] text-[#777A70]">
-            Last successful retrieval: {new Date(report.current_provenance.fetched_at).toLocaleString()}
-            {stale ? " · Refresh failed; this report is stale" : refreshing ? " · Refresh in progress" : report.current_provenance.is_cached ? " · Served from cache" : " · Retrieved live"}
+            {report.current_provenance.is_available === false
+              ? "No successful air-quality retrieval is available."
+              : <>Last successful retrieval: {fetchedAt ? new Date(fetchedAt).toLocaleString() : "Unavailable"}
+                {staleAqi ? " · Refresh failed; this report is stale" : refreshing ? " · Refresh in progress" : report.current_provenance.is_cached ? " · Cached air-quality data" : " · Retrieved live"}</>}
           </p>
           <p className="pt-2 border-t border-[#E2E1D9] text-[11px] text-[#777A70] leading-relaxed">
             {report.health_disclaimer}

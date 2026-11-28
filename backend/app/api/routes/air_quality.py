@@ -36,7 +36,10 @@ async def get_air_quality(
         timezone=timezone.strip(),
         location_name=name.strip(),
     )
-    if report.current_provenance.is_stale:
+    weather_rate_limited = bool(
+        report.weather_provenance and report.weather_provenance.rate_limited
+    )
+    if report.current_provenance.rate_limited or weather_rate_limited:
         retry_after = await request.app.state.open_meteo_client.cooldown_remaining_seconds()
         if retry_after is not None:
             response.headers["Retry-After"] = str(retry_after)
