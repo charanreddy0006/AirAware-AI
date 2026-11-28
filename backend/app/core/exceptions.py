@@ -26,11 +26,18 @@ class UpstreamUnavailableError(AirAwareError):
     """Raised when an external telemetry or geocoding provider cannot be reached."""
 
     def __init__(
-        self, provider: str, message: str, *, retry_after_seconds: int | None = None
+        self,
+        provider: str,
+        message: str,
+        *,
+        retry_after_seconds: int | None = None,
+        rate_limited: bool = False,
     ) -> None:
-        details: dict[str, str | int] = {"provider": provider}
+        details: dict[str, str | int | bool] = {"provider": provider}
         if retry_after_seconds is not None:
             details["retry_after_seconds"] = retry_after_seconds
+        if rate_limited:
+            details["rate_limited"] = True
         super().__init__(
             message=message,
             code="upstream_unavailable",

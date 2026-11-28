@@ -19,9 +19,19 @@ interface ErrorBannerProps {
   message: string;
   onRetry: () => void;
   hasPreviousData?: boolean;
+  rateLimited?: boolean;
+  retryAllowed?: boolean;
+  lastUpdated?: string | null;
 }
 
-export function ErrorBanner({ message, onRetry, hasPreviousData = false }: ErrorBannerProps) {
+export function ErrorBanner({
+  message,
+  onRetry,
+  hasPreviousData = false,
+  rateLimited = false,
+  retryAllowed = true,
+  lastUpdated,
+}: ErrorBannerProps) {
   return (
     <div
       role="alert"
@@ -31,22 +41,47 @@ export function ErrorBanner({ message, onRetry, hasPreviousData = false }: Error
         <AlertCircle className="w-4 h-4 text-[#9A3B26] shrink-0 mt-0.5" />
         <div>
           <h2 className="text-sm font-semibold text-[#9A3B26]">
-            {hasPreviousData ? "Refresh Failed — Showing Stale Data" : "Air Quality Data Unavailable"}
+            {rateLimited
+              ? hasPreviousData
+                ? "Provider Rate-Limited — Showing Stale Data"
+                : "Provider Temporarily Rate-Limited"
+              : hasPreviousData
+                ? "Refresh Failed — Showing Stale Data"
+                : "Air Quality Data Unavailable"}
           </h2>
           <p className="text-xs sm:text-sm text-[#292D29] mt-1">
-            {hasPreviousData ? `${message} The displayed report is the last successful result and may be out of date.` : message}
+            {rateLimited
+              ? hasPreviousData
+                ? "Open-Meteo is temporarily rate-limiting requests. Showing the last successful retrieval."
+                : "Open-Meteo is temporarily rate-limiting requests. Environmental data is unavailable right now."
+              : hasPreviousData
+                ? `${message} The displayed report is the last successful result and may be out of date.`
+                : message}
           </p>
+          {hasPreviousData && lastUpdated && (
+            <p className="mt-1 text-xs text-[#777A70]">
+              {rateLimited ? "Cached data · Last updated " : "Last updated · "}
+              {new Date(lastUpdated).toLocaleString()}
+            </p>
+          )}
+          {rateLimited && !retryAllowed && (
+            <p className="mt-1 text-xs text-[#777A70]">
+              Retry is paused while the provider cooldown is active.
+            </p>
+          )}
         </div>
       </div>
 
-      <button
-        type="button"
-        onClick={onRetry}
-        className="inline-flex items-center justify-center gap-1.5 rounded border border-[#9A3B26]/30 bg-white px-3.5 py-1.5 text-xs font-medium text-[#9A3B26] hover:bg-[#F7F6F2] transition-colors shrink-0"
-      >
-        <RefreshCw className="w-3.5 h-3.5" />
-        Retry
-      </button>
+      {retryAllowed && (
+        <button
+          type="button"
+          onClick={onRetry}
+          className="inline-flex items-center justify-center gap-1.5 rounded border border-[#9A3B26]/30 bg-white px-3.5 py-1.5 text-xs font-medium text-[#9A3B26] hover:bg-[#F7F6F2] transition-colors shrink-0"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          Retry
+        </button>
+      )}
     </div>
   );
 }

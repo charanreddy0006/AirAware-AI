@@ -8,6 +8,7 @@ interface HeaderProps {
   report: AirQualityReport | null;
   loading: boolean;
   stale: boolean;
+  retryAllowed: boolean;
   profile: HouseholdProfile;
   onSelectLocation: (loc: LocationResult) => void;
   onRefresh: () => void;
@@ -19,6 +20,7 @@ export function Header({
   report,
   loading,
   stale,
+  retryAllowed,
   profile,
   onSelectLocation,
   onRefresh,
@@ -86,7 +88,7 @@ export function Header({
             <button
               type="button"
               onClick={onRefresh}
-              disabled={loading}
+              disabled={loading || !retryAllowed}
               aria-label="Refresh air quality data"
               className="inline-flex items-center gap-1.5 rounded border border-[#E2E1D9] bg-white px-2.5 py-1.5 text-xs font-medium text-[#292D29] hover:bg-[#ECEDE6] disabled:opacity-50 transition-colors"
             >
@@ -146,7 +148,7 @@ export function Header({
                   : "Awaiting telemetry..."}
               </div>
               <div className="flex lg:hidden items-center gap-2">
-                <button type="button" onClick={onRefresh} disabled={loading} className="inline-flex items-center gap-1 rounded border border-[#E2E1D9] bg-white px-2.5 py-1 text-xs text-[#292D29]">
+                <button type="button" onClick={onRefresh} disabled={loading || !retryAllowed} className="inline-flex items-center gap-1 rounded border border-[#E2E1D9] bg-white px-2.5 py-1 text-xs text-[#292D29]">
                   <RefreshCw className={`w-3 h-3 text-[#315B46] ${loading ? "animate-spin" : ""}`} /> Refresh
                 </button>
                 <button type="button" onClick={() => { setMobileMenuOpen(false); onOpenProfile(); }} className="inline-flex items-center gap-1 rounded border border-[#E2E1D9] bg-white px-2.5 py-1 text-xs text-[#292D29]">

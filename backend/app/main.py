@@ -34,6 +34,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.http_client = http_client
 
     open_meteo_client = OpenMeteoClient(http_client=http_client, settings=settings)
+    app.state.open_meteo_client = open_meteo_client
     telemetry_cache: TTLStore[AirQualityReport] = TTLStore(
         maxsize=256,
         ttl_seconds=settings.TELEMETRY_CACHE_TTL_SECONDS,
@@ -93,6 +94,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type"],
+        expose_headers=["Retry-After", "X-Provider-Rate-Limited"],
     )
 
     register_exception_handlers(app)

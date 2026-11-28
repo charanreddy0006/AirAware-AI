@@ -29,6 +29,7 @@ _WEATHER_HOURLY_VARS = (
 )
 
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_SHORT_RETRY_AFTER_SECONDS = 2
 
 
 class OpenMeteoClient:
@@ -50,6 +51,8 @@ class OpenMeteoClient:
     async def _get_json(self, url: str, params: dict[str, Any], provider: str) -> dict[str, Any]:
         """Perform an async GET request with bounded retries on transient failures."""
         retry_after_seconds: int | None = None
+        retry_delay_seconds: float | None = None
+        rate_limited = False
 
         for attempt in range(self._max_retries + 1):
             try:
@@ -58,11 +61,9 @@ class OpenMeteoClient:
                     response = await self._http.get(url, params=params)
                 if response.status_code in _RETRYABLE_STATUS_CODES:
                     if response.status_code == 429:
+                        rate_limited = True
                         retry_after_seconds = self._parse_retry_after(
                             response.headers.get("Retry-After")
-                        )
-                        await self._set_shared_cooldown(
-                            retry_after_seconds if retry_after_seconds is not None else 1
                         )
                     raise httpx.HTTPStatusError(
                         f"Transient upstream status {response.status_code}",
@@ -88,18 +89,66 @@ class OpenMeteoClient:
                     and exc.response.status_code not in _RETRYABLE_STATUS_CODES
                 ):
                     break
-                if retry_after_seconds is not None and retry_after_seconds > 2:
-                    # Return promptly for long provider delays; the caller gets an explicit
-                    # Retry-After header instead of holding a request open for minutes.
-                    break
+                is_rate_limit = (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code == 429
+                )
+                if is_rate_limit:
+                    application_window = self._settings.OPEN_METEO_429_COOLDOWN_SECONDS
+                    if retry_after_seconds is None:
+                        # A missing/malformed provider delay is handled conservatively. Avoid
+                        # immediate repeated requests and apply the configurable short window.
+                        retry_delay_seconds = float(application_window)
+                        await self._set_shared_cooldown(retry_delay_seconds)
+                        break
+
+                    if retry_after_seconds > _SHORT_RETRY_AFTER_SECONDS:
+                        # Never sleep for a provider-specified long delay inside a request.
+                        # Preserve unusually long values; otherwise use the app's short window.
+                        retry_delay_seconds = (
+                            float(retry_after_seconds)
+                            if retry_after_seconds > application_window
+                            else float(max(retry_after_seconds, application_window))
+                        )
+                        await self._set_shared_cooldown(retry_delay_seconds)
+                        break
+
+                    if attempt >= self._max_retries:
+                        # Exhausted a short Retry-After; impose the application window so
+                        # manual refreshes cannot form a rapid retry loop.
+                        retry_delay_seconds = float(
+                            max(retry_after_seconds, application_window)
+                        )
+                        await self._set_shared_cooldown(retry_delay_seconds)
+                        break
+
+                    backoff = min(8.0, 0.5 * (2**attempt)) * random.uniform(0.8, 1.2)
+                    retry_delay_seconds = max(float(retry_after_seconds), backoff)
+                    await self._set_shared_cooldown(retry_delay_seconds)
+                    await asyncio.sleep(retry_delay_seconds + 0.01)
+                    continue
+
                 if attempt < self._max_retries:
                     backoff = min(8.0, 0.5 * (2**attempt)) * random.uniform(0.8, 1.2)
-                    delay = max(backoff, float(retry_after_seconds or 0))
-                    if retry_after_seconds is not None:
-                        delay += random.uniform(0.1, 0.5)
-                    await asyncio.sleep(delay)
+                    await asyncio.sleep(backoff)
             except (httpx.HTTPError, ValueError):
                 break
+
+        if rate_limited:
+            delay = math.ceil(
+                retry_delay_seconds
+                if retry_delay_seconds is not None
+                else max(
+                    float(retry_after_seconds or 0),
+                    float(self._settings.OPEN_METEO_429_COOLDOWN_SECONDS),
+                )
+            )
+            raise UpstreamUnavailableError(
+                provider,
+                f"{provider} is temporarily rate-limiting environmental data requests.",
+                retry_after_seconds=delay,
+                rate_limited=True,
+            )
 
         delay = retry_after_seconds or 2
         raise UpstreamUnavailableError(
@@ -114,17 +163,18 @@ class OpenMeteoClient:
         if not value:
             return None
         try:
-            return max(0, int(float(value)))
+            parsed_seconds = int(value.strip())
+            return parsed_seconds if parsed_seconds >= 0 else None
         except ValueError:
             try:
                 retry_at = parsedate_to_datetime(value)
                 if retry_at.tzinfo is None:
                     retry_at = retry_at.replace(tzinfo=UTC)
-                return max(0, int((retry_at - datetime.now(UTC)).total_seconds()))
-            except (TypeError, ValueError, OverflowError):
+                return max(0, math.ceil((retry_at - datetime.now(UTC)).total_seconds()))
+            except (TypeError, ValueError, OverflowError, IndexError):
                 return None
 
-    async def _set_shared_cooldown(self, delay_seconds: int) -> None:
+    async def _set_shared_cooldown(self, delay_seconds: float) -> None:
         """Share a provider cooldown so queued requests do not immediately retry together."""
         async with self._backoff_lock:
             self._retry_not_before = max(
@@ -132,15 +182,29 @@ class OpenMeteoClient:
                 time.monotonic() + max(0, delay_seconds),
             )
 
-    async def _check_shared_cooldown(self, provider: str) -> None:
+    async def cooldown_remaining_seconds(self) -> int | None:
+        """Return the shared provider cooldown remaining, rounded up for Retry-After."""
         async with self._backoff_lock:
             delay = self._retry_not_before - time.monotonic()
-        if delay > 0:
+        return math.ceil(delay) if delay > 0 else None
+
+    async def _check_shared_cooldown(self, provider: str) -> None:
+        while True:
+            async with self._backoff_lock:
+                delay = self._retry_not_before - time.monotonic()
+            if delay <= 0:
+                return
+            if delay <= _SHORT_RETRY_AFTER_SECONDS:
+                # Brief backoffs coordinate already-related AQ/weather requests without
+                # failing the whole dashboard fetch. Recheck in case another 429 extended it.
+                await asyncio.sleep(delay + 0.01)
+                continue
             remaining = math.ceil(delay)
             raise UpstreamUnavailableError(
                 provider,
-                f"Open-Meteo is temporarily rate-limited. Please retry in about {remaining} seconds.",
+                "Open-Meteo is temporarily rate-limiting environmental data requests.",
                 retry_after_seconds=remaining,
+                rate_limited=True,
             )
 
     async def search_locations(self, query: str, count: int = 6) -> list[LocationResult]:

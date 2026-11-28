@@ -294,6 +294,7 @@ Copy `backend/.env.example` to the ignored local file `backend/.env`. `.env` fil
 | `OPEN_METEO_AIR_QUALITY_URL` | Backend | Air-quality API endpoint; default is Open-Meteo's public endpoint. |
 | `OPEN_METEO_WEATHER_URL` | Backend | Weather API endpoint; default is Open-Meteo's public endpoint. |
 | `OPEN_METEO_GEOCODING_URL` | Backend | Geocoding API endpoint; default is Open-Meteo's public endpoint. |
+| `OPEN_METEO_429_COOLDOWN_SECONDS` | Backend | Application cooldown for missing/malformed or short transient 429 responses; default `180`, allowed range `120`–`300`. Longer explicit provider `Retry-After` values are preserved. |
 | `VITE_API_BASE_URL` | Frontend build | Public backend origin for deployed builds. Leave empty locally to use Vite's `/api` proxy. Never put credentials here; Vite variables are embedded in public JavaScript. |
 
 The root and frontend `.env.example` files document the public frontend API URL; `backend/.env.example` contains placeholders only. No actual credentials belong in any example file.

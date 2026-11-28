@@ -17,31 +17,54 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/+$/, "");
 export class ApiClientError extends Error {
   status: number;
   code: string;
+  rateLimited: boolean;
+  retryAfterSeconds: number | null;
 
-  constructor(message: string, status: number, code = "api_error") {
+  constructor(
+    message: string,
+    status: number,
+    code = "api_error",
+    options: { rateLimited?: boolean; retryAfterSeconds?: number | null } = {}
+  ) {
     super(message);
     this.name = "ApiClientError";
     this.status = status;
     this.code = code;
+    this.rateLimited = options.rateLimited ?? false;
+    this.retryAfterSeconds = options.retryAfterSeconds ?? null;
   }
 }
 
 async function parseErrorResponse(response: Response): Promise<ApiClientError> {
   try {
     const body = (await response.json()) as {
-      error?: { code?: string; message?: string };
+      error?: {
+        code?: string;
+        message?: string;
+        details?: { rate_limited?: boolean; retry_after_seconds?: number };
+      };
       detail?: string;
     };
     if (body?.error?.message) {
       const code = body.error.code ?? "api_error";
-      const message = code === "ai_ungrounded_measurement"
+      const rateLimited = body.error.details?.rate_limited === true;
+      const retryAfterHeader = response.headers?.get?.("Retry-After");
+      const headerRetryAfter = retryAfterHeader ? Number(retryAfterHeader) : Number.NaN;
+      const bodyRetryAfter = body.error.details?.retry_after_seconds;
+      const retryAfterSeconds = Number.isFinite(bodyRetryAfter)
+        ? bodyRetryAfter
+        : Number.isFinite(headerRetryAfter) && headerRetryAfter >= 0
+          ? headerRetryAfter
+          : null;
+      const message = rateLimited
+        ? "Open-Meteo is temporarily rate-limiting environmental data requests."
+        : code === "ai_ungrounded_measurement"
         ? "The AI response included a measurement or time that could not be verified against the available telemetry. Please retry."
         : body.error.message;
-      return new ApiClientError(
-        message,
-        response.status,
-        code
-      );
+      return new ApiClientError(message, response.status, code, {
+        rateLimited,
+        retryAfterSeconds,
+      });
     }
     if (typeof body?.detail === "string") {
       return new ApiClientError(body.detail, response.status, "validation_error");
@@ -86,7 +109,11 @@ export async function searchLocations(
 export async function fetchAirQuality(
   location: Pick<LocationResult, "latitude" | "longitude" | "timezone" | "name">,
   signal?: AbortSignal
-): Promise<AirQualityReport> {
+): Promise<{
+  report: AirQualityReport;
+  rateLimited: boolean;
+  retryAfterSeconds: number | null;
+}> {
   const params = new URLSearchParams({
     lat: location.latitude.toString(),
     lon: location.longitude.toString(),
@@ -99,7 +126,15 @@ export async function fetchAirQuality(
   if (!response.ok) {
     throw await parseErrorResponse(response);
   }
-  return (await response.json()) as AirQualityReport;
+  const report = (await response.json()) as AirQualityReport;
+  const retryAfterHeader = response.headers?.get?.("Retry-After");
+  const parsedRetryAfter = retryAfterHeader ? Number(retryAfterHeader) : Number.NaN;
+  return {
+    report,
+    rateLimited: response.headers?.get?.("X-Provider-Rate-Limited") === "true",
+    retryAfterSeconds:
+      Number.isFinite(parsedRetryAfter) && parsedRetryAfter >= 0 ? parsedRetryAfter : null,
+  };
 }
 
 async function postAdvisor<T>(

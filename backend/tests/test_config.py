@@ -41,6 +41,17 @@ def test_gemini_model_defaults_to_supported_flash_lite_and_is_configurable(monke
     assert Settings(_env_file=None).GEMINI_MODEL == "gemini-account-selected-model"
 
 
+def test_open_meteo_rate_limit_cooldown_is_configurable_and_bounded(monkeypatch) -> None:
+    monkeypatch.delenv("OPEN_METEO_429_COOLDOWN_SECONDS", raising=False)
+    assert Settings(_env_file=None).OPEN_METEO_429_COOLDOWN_SECONDS == 180
+
+    monkeypatch.setenv("OPEN_METEO_429_COOLDOWN_SECONDS", "240")
+    assert Settings(_env_file=None).OPEN_METEO_429_COOLDOWN_SECONDS == 240
+
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, OPEN_METEO_429_COOLDOWN_SECONDS=60)
+
+
 @pytest.mark.parametrize(
     "cors_value",
     [

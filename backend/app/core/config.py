@@ -61,6 +61,7 @@ class Settings(BaseSettings):
     OPEN_METEO_WEATHER_URL: str = "https://api.open-meteo.com/v1/forecast"
     OPEN_METEO_GEOCODING_URL: str = "https://geocoding-api.open-meteo.com/v1/search"
     HTTP_TIMEOUT_SECONDS: float = 10.0
+    OPEN_METEO_429_COOLDOWN_SECONDS: int = Field(default=180, ge=120, le=300)
 
     # Caching and rate limiting
     TELEMETRY_CACHE_TTL_SECONDS: int = 900

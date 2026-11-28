@@ -11,7 +11,18 @@ import { useAirQualityDashboard } from "./hooks/useAirQualityDashboard";
 import { useHouseholdProfile } from "./hooks/useHouseholdProfile";
 
 export function App() {
-  const { location, report, loading, error, stale, selectLocation, refresh } =
+  const {
+    location,
+    report,
+    loading,
+    error,
+    stale,
+    rateLimited,
+    retryAllowed,
+    lastUpdated,
+    selectLocation,
+    refresh,
+  } =
     useAirQualityDashboard();
   const { profile, updateProfile, resetProfile } = useHouseholdProfile();
   const [profileOpen, setProfileOpen] = useState(false);
@@ -23,6 +34,7 @@ export function App() {
         report={report}
         loading={loading}
         stale={stale}
+        retryAllowed={retryAllowed}
         profile={profile}
         onSelectLocation={selectLocation}
         onRefresh={refresh}
@@ -30,7 +42,16 @@ export function App() {
       />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-5 sm:px-8 lg:px-12 py-10 sm:py-14 space-y-14">
-        {error && <ErrorBanner message={error} onRetry={refresh} hasPreviousData={Boolean(report)} />}
+        {error && (
+          <ErrorBanner
+            message={error}
+            onRetry={refresh}
+            hasPreviousData={Boolean(report)}
+            rateLimited={rateLimited}
+            retryAllowed={retryAllowed}
+            lastUpdated={lastUpdated}
+          />
+        )}
 
         {loading && !report ? (
           <DashboardSkeleton />

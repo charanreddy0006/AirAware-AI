@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from app.clients.open_meteo import OpenMeteoClient
 from app.core.config import Settings
+from app.core.exceptions import UpstreamUnavailableError
 from app.main import create_app
 
 
@@ -281,10 +282,10 @@ def test_429_retries_after_and_recovers() -> None:
 
 @respx.mock
 def test_429_without_cache_returns_retryable_friendly_error() -> None:
-    """Exhausted 429 retries return a clear service response and retry guidance."""
-    settings = Settings()
+    """A missing Retry-After applies the short shared application cooldown once."""
+    settings = Settings(OPEN_METEO_429_COOLDOWN_SECONDS=180)
     aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
-        return_value=httpx.Response(429, headers={"Retry-After": "0"})
+        return_value=httpx.Response(429)
     )
     respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
         return_value=httpx.Response(200, json=_sample_weather_payload())
@@ -292,18 +293,19 @@ def test_429_without_cache_returns_retryable_friendly_error() -> None:
     with TestClient(create_app(settings=settings)) as client:
         response = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
     assert response.status_code == 503
-    assert response.headers["retry-after"] == "2"
-    assert "temporarily unavailable" in response.json()["error"]["message"]
-    assert response.json()["error"]["details"]["retry_after_seconds"] == 2
-    assert aq_route.call_count == 3
+    assert response.headers["retry-after"] == "180"
+    assert "rate-limiting" in response.json()["error"]["message"]
+    assert response.json()["error"]["details"]["retry_after_seconds"] == 180
+    assert response.json()["error"]["details"]["rate_limited"] is True
+    assert aq_route.call_count == 1
 
 
 @respx.mock
-def test_long_retry_after_is_returned_without_sleeping_or_retrying() -> None:
-    """Long provider cooldowns are surfaced promptly rather than tying up a request."""
+def test_long_retry_after_is_preserved_without_sleeping_or_retrying() -> None:
+    """An unusually long explicit provider delay is respected and surfaced as metadata."""
     settings = Settings()
     aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
-        return_value=httpx.Response(429, headers={"Retry-After": "120"})
+        return_value=httpx.Response(429, headers={"Retry-After": "59964"})
     )
     respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
         return_value=httpx.Response(200, json=_sample_weather_payload())
@@ -311,7 +313,10 @@ def test_long_retry_after_is_returned_without_sleeping_or_retrying() -> None:
     with TestClient(create_app(settings=settings)) as client:
         response = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
     assert response.status_code == 503
-    assert response.headers["retry-after"] == "120"
+    assert response.headers["retry-after"] == "59964"
+    assert response.json()["error"]["details"]["retry_after_seconds"] == 59964
+    assert response.json()["error"]["details"]["rate_limited"] is True
+    assert "59964" not in response.json()["error"]["message"]
     assert aq_route.call_count == 1
 
 
@@ -321,6 +326,103 @@ def test_retry_after_http_date_is_parsed() -> None:
     parsed = OpenMeteoClient._parse_retry_after(value)
     assert parsed is not None
     assert 58 <= parsed <= 60
+
+
+@pytest.mark.parametrize("value", ["180", " 240 "])
+def test_retry_after_numeric_seconds_are_parsed(value: str) -> None:
+    assert OpenMeteoClient._parse_retry_after(value) == int(value.strip())
+
+
+@pytest.mark.parametrize("value", [None, "", "later", "1.5", "-20"])
+def test_retry_after_missing_or_malformed_value_is_rejected(value: str | None) -> None:
+    assert OpenMeteoClient._parse_retry_after(value) is None
+
+
+@pytest.mark.parametrize("retry_after", ["tomorrow", "1.5", "-1"])
+@respx.mock
+def test_malformed_retry_after_uses_configured_cooldown(retry_after: str) -> None:
+    settings = Settings(OPEN_METEO_429_COOLDOWN_SECONDS=240)
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        return_value=httpx.Response(429, headers={"Retry-After": retry_after})
+    )
+    respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        return_value=httpx.Response(200, json=_sample_weather_payload())
+    )
+    with TestClient(create_app(settings=settings)) as client:
+        response = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "240"
+    assert response.json()["error"]["details"]["rate_limited"] is True
+    assert aq_route.call_count == 1
+
+
+@respx.mock
+def test_medium_retry_after_uses_short_application_window() -> None:
+    settings = Settings(OPEN_METEO_429_COOLDOWN_SECONDS=180)
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        return_value=httpx.Response(429, headers={"Retry-After": "120"})
+    )
+    respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        return_value=httpx.Response(200, json=_sample_weather_payload())
+    )
+    with TestClient(create_app(settings=settings)) as client:
+        response = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "180"
+    assert aq_route.call_count == 1
+
+
+@respx.mock
+async def test_rate_limit_cooldown_is_shared_across_provider_requests() -> None:
+    settings = Settings(OPEN_METEO_429_COOLDOWN_SECONDS=180)
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        return_value=httpx.Response(429)
+    )
+    geo_route = respx.get(settings.OPEN_METEO_GEOCODING_URL).mock(
+        return_value=httpx.Response(200, json={"results": []})
+    )
+    async with httpx.AsyncClient() as http_client:
+        client = OpenMeteoClient(http_client, settings)
+        with pytest.raises(UpstreamUnavailableError) as first_error:
+            await client._get_json(
+                settings.OPEN_METEO_AIR_QUALITY_URL, {}, "Open-Meteo Air Quality"
+            )
+        assert first_error.value.details["retry_after_seconds"] == 180
+        with pytest.raises(UpstreamUnavailableError) as second_error:
+            await client._get_json(
+                settings.OPEN_METEO_GEOCODING_URL, {}, "Open-Meteo Geocoding"
+            )
+        assert second_error.value.details["rate_limited"] is True
+        assert aq_route.call_count == 1
+        assert geo_route.call_count == 0
+
+
+@respx.mock
+async def test_transient_backoff_uses_exponential_jitter(monkeypatch) -> None:
+    from app.clients import open_meteo
+
+    settings = Settings()
+    route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        side_effect=[
+            httpx.Response(503),
+            httpx.Response(503),
+            httpx.Response(200, json={"ok": True}),
+        ]
+    )
+    delays: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(open_meteo.random, "uniform", lambda low, _high: low)
+    monkeypatch.setattr(open_meteo.asyncio, "sleep", record_sleep)
+    async with httpx.AsyncClient() as http_client:
+        client = OpenMeteoClient(http_client, settings)
+        assert await client._get_json(
+            settings.OPEN_METEO_AIR_QUALITY_URL, {}, "Open-Meteo Air Quality"
+        ) == {"ok": True}
+    assert delays == [0.4, 0.8]
+    assert route.call_count == 3
 
 
 @respx.mock
@@ -348,15 +450,53 @@ def test_stale_telemetry_is_returned_with_original_timestamp_on_failure() -> Non
         first = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
         original_fetched_at = first.json()["current_provenance"]["fetched_at"]
         app.state.telemetry_cache.clear()  # Exercise the stale-only path deterministically.
-        stale = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
+        stale = client.get(
+            "/api/air-quality",
+            params={"lat": 22.30, "lon": 70.80},
+            headers={"Origin": "http://localhost:5173"},
+        )
     assert stale.status_code == 200
     data = stale.json()
     assert data["current_provenance"]["is_cached"] is True
     assert data["current_provenance"]["is_stale"] is True
     assert data["forecast_provenance"]["is_stale"] is True
     assert data["current_provenance"]["fetched_at"] == original_fetched_at
+    assert stale.headers["x-provider-rate-limited"] == "true"
+    assert stale.headers["retry-after"] == "180"
+    assert "Retry-After" in stale.headers["access-control-expose-headers"]
+    assert "X-Provider-Rate-Limited" in stale.headers["access-control-expose-headers"]
     assert 2 <= aq_route.call_count <= 4
-    assert 2 <= weather_route.call_count <= 4
+    assert 1 <= weather_route.call_count <= 4
+
+
+@respx.mock
+def test_long_rate_limit_stale_fallback_preserves_data_timestamp_and_retry_after() -> None:
+    settings = Settings()
+    aq_route = respx.get(settings.OPEN_METEO_AIR_QUALITY_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_aq_payload()),
+            httpx.Response(429, headers={"Retry-After": "59964"}),
+        ]
+    )
+    respx.get(settings.OPEN_METEO_WEATHER_URL).mock(
+        return_value=httpx.Response(200, json=_sample_weather_payload())
+    )
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        first = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
+        original = first.json()
+        app.state.telemetry_cache.clear()
+        stale = client.get("/api/air-quality", params={"lat": 22.30, "lon": 70.80})
+
+    data = stale.json()
+    assert stale.status_code == 200
+    assert stale.headers["x-provider-rate-limited"] == "true"
+    assert 59900 <= int(stale.headers["retry-after"]) <= 59964
+    assert data["current_us_aqi"] == original["current_us_aqi"] == 83
+    assert data["weather"]["temperature_c"] == original["weather"]["temperature_c"]
+    assert data["current_provenance"]["fetched_at"] == original["current_provenance"]["fetched_at"]
+    assert data["current_provenance"]["is_stale"] is True
+    assert aq_route.call_count == 2
 
 
 @respx.mock

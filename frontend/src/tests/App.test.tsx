@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import type { AirQualityReport } from "../types/airQuality";
@@ -141,6 +141,149 @@ describe("AirAware AI Phase 3 Dashboard", () => {
       await screen.findByText("Air Quality Data Unavailable")
     ).toBeInTheDocument();
     expect(screen.getByText("Open-Meteo upstream timeout")).toBeInTheDocument();
+  });
+
+  it("hides retry during the provider cooldown and enables it when permitted", async () => {
+    vi.useFakeTimers();
+    const rateLimitResponse = {
+      ok: false,
+      status: 503,
+      headers: new Headers({ "Retry-After": "180" }),
+      json: async () => ({
+        error: {
+          code: "upstream_unavailable",
+          message: "Open-Meteo is temporarily rate-limiting environmental data requests.",
+          details: { provider: "Open-Meteo Weather", rate_limited: true, retry_after_seconds: 180 },
+        },
+      }),
+    };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(rateLimitResponse)
+      .mockResolvedValueOnce({ ok: true, json: async () => buildSampleReport() });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      render(<App />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText("Provider Temporarily Rate-Limited")).toBeInTheDocument();
+      expect(screen.getByText(/Open-Meteo is temporarily rate-limiting requests/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(179_999);
+      });
+      expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("168")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps cached report visible and suppresses long provider countdowns", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => buildSampleReport() })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        headers: new Headers({ "Retry-After": "59964" }),
+        json: async () => ({
+          error: {
+            code: "upstream_unavailable",
+            message: "Open-Meteo is temporarily rate-limiting environmental data requests.",
+            details: {
+              provider: "Open-Meteo Weather",
+              rate_limited: true,
+              retry_after_seconds: 59964,
+            },
+          },
+        }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    expect(await screen.findByText("168")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh air quality data" }));
+
+    expect(await screen.findByText("Provider Rate-Limited — Showing Stale Data")).toBeInTheDocument();
+    expect(screen.getByText(/Cached data · Last updated/)).toBeInTheDocument();
+    expect(screen.getByText("168")).toBeInTheDocument();
+    expect(screen.queryByText(/59964|16 hours/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  });
+
+  it("recognizes stale-cache rate-limit metadata and waits before allowing refresh", async () => {
+    vi.useFakeTimers();
+    const staleReport = buildSampleReport({
+      current_provenance: {
+        ...buildSampleReport().current_provenance,
+        is_cached: true,
+        is_stale: true,
+      },
+      forecast_provenance: {
+        ...buildSampleReport().forecast_provenance,
+        is_cached: true,
+        is_stale: true,
+      },
+    });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => buildSampleReport() })
+      .mockResolvedValueOnce({
+        ok: true,
+        headers: new Headers({
+          "Retry-After": "2",
+          "X-Provider-Rate-Limited": "true",
+        }),
+        json: async () => staleReport,
+      })
+      .mockResolvedValueOnce({ ok: true, json: async () => buildSampleReport() });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      render(<App />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Refresh air quality data" }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText("Provider Rate-Limited — Showing Stale Data")).toBeInTheDocument();
+      expect(screen.getByText(/Cached data · Last updated/)).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          `Cached data · Last updated ${new Date(staleReport.current_provenance.fetched_at).toLocaleString()}`
+        )
+      ).toBeInTheDocument();
+      expect(screen.getByText(/Refresh failed; this report is stale/i)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+      expect(screen.queryByText(/Retrieved live/)).not.toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Refresh air quality data" }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the previous report but labels it stale when refresh fails", async () => {
